@@ -124,6 +124,8 @@ export async function createClient(
     // Reserved x402 payment slots: allocation must persist across tool calls (one client per call) so a
     // retry re-sends the same signed payment and a slot index is never handed out twice.
     slotStoreDir: slotStoreDir(),
+    // Guardian co-signature requests must survive across tool calls: the owner completes a request in a later call.
+    guardianRequestDir: guardianRequestDir(),
   };
 
   // SDK resolves RPC from SUPPORTED_CHAINS[chain].rpcDefault when config.rpcUrl is not set.
@@ -177,6 +179,12 @@ export async function createClient(
  *  written there until the first slot payment. */
 export function slotStoreDir(): string {
   return process.env['AZETH_SLOT_DIR'] ?? join(homedir(), '.azeth', 'slots');
+}
+
+/** Directory for the owner's pending guardian co-signature requests: AZETH_GUARDIAN_REQUEST_DIR, else
+ *  ~/.azeth/guardian-requests. Nothing is written there until the first request. */
+export function guardianRequestDir(): string {
+  return process.env['AZETH_GUARDIAN_REQUEST_DIR'] ?? join(homedir(), '.azeth', 'guardian-requests');
 }
 
 /** Validate that a string looks like a hex private key */

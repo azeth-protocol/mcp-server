@@ -118,11 +118,23 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
       const reason = details?.reason as string | undefined;
       switch (reason) {
         case 'EXCEEDS_TX_LIMIT':
-          return `Single transaction exceeds per-tx USD limit${details?.maxTxAmountUSD ? ` (${String(details.maxTxAmountUSD)})` : ''}. Split into smaller amounts.`;
+          return `Single transaction exceeds per-tx USD limit${details?.maxTxAmountUSD ? ` (${String(details.maxTxAmountUSD)})` : ''}.${guardianTierHint(details)} Otherwise split into smaller amounts.`;
         case 'EXCEEDS_DAILY_LIMIT':
-          return `Would push spending in the rolling 24-hour window past the daily spend limit${details?.dailySpendLimitUSD ? ` (${String(details.dailySpendLimitUSD)})` : ''}${details?.dailySpentUSD ? `. Spent in the last 24 hours: ${String(details.dailySpentUSD)}` : ''}. The window is rolling: wait for older spending to leave it, or increase the limit via the guardian.`;
+          return `Would push spending in the rolling 24-hour window past the daily spend limit${details?.dailySpendLimitUSD ? ` (${String(details.dailySpendLimitUSD)})` : ''}${details?.dailySpentUSD ? `. Spent in the last 24 hours: ${String(details.dailySpentUSD)}` : ''}.${guardianTierHint(details)} The window is rolling: wait for older spending to leave it, or raise the limit with azeth_propose_limits (takes effect after 24 hours; the guardian can veto it).`;
         case 'TARGET_NOT_WHITELISTED':
           return 'Target is not in the whitelist. Add via setTokenWhitelist or setProtocolWhitelist.';
+        case 'TimelockNotExpired':
+          return 'Not due yet: retry at the time given in the message. Nothing was sent and no fee was paid.';
+        case 'ChangeAlreadyPending':
+          return 'Another change is pending. Cancel it first (azeth_cancel_limits_change / azeth_cancel_emergency_withdrawal), or let the guardian veto it. Nothing was sent.';
+        case 'NoPendingChange':
+        case 'NoPendingEmergency':
+          return 'Nothing is pending: check with azeth_get_guardrails. Nothing was sent.';
+        case 'GuardrailChangeExpired':
+        case 'EmergencyExpired':
+          return 'It expired without being executed: start it again. Nothing was sent.';
+        case 'EXCEEDS_GUARDIAN_TIER':
+          return 'Not even the guardian\'s co-signature allows this amount. Send less, wait for older spending to leave the 24-hour window, or raise the guardian tier with azeth_propose_limits (24 hours; the guardian can veto it).';
         case 'ORACLE_STALE':
           return 'Chainlink price oracle is stale — this is common on testnet (Base Sepolia). Options: (1) use ETH transfers instead of USDC, (2) add a guardian co-signature, or (3) switch to Base mainnet where oracles update regularly.';
         default:
@@ -188,6 +200,10 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
       return 'A network request failed. Check your connection and retry.';
     }
     case 'INVALID_INPUT': {
+      if (details?.reason === 'PaymentSlotsNotExpired') {
+        return 'Retry after the expiry given in the message; azeth_get_guardrails lists the batches with their status. Nothing was sent.';
+      }
+      if (details?.reason === 'PaymentSlotsAlreadyReleased') return 'Nothing left to release in this batch.';
       const matches = details?.matches as Array<{ tokenId: string; owner: string; name: string }> | undefined;
       if (matches && matches.length > 1) {
         const examples = matches.slice(0, 3).map(m => `#token:${m.tokenId}`).join(', ');
@@ -213,6 +229,16 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
     default:
       return undefined;
   }
+}
+
+/** One sentence on the guardian tier for a refusal above the standard limits (from the SDK's refusal details). */
+function guardianTierHint(details?: Record<string, unknown>): string {
+  if (!details || details['fitsGuardianTier'] === undefined) return '';
+  const cap = details['guardianMaxTxAmountUSD'] !== undefined ? String(details['guardianMaxTxAmountUSD']) : 'the guardian-tier cap';
+  const daily = details['guardianDailySpendLimitUSD'] !== undefined ? String(details['guardianDailySpendLimitUSD']) : 'the guardian-tier daily limit';
+  return details['fitsGuardianTier'] === true
+    ? ` It fits the guardian tier (up to ${cap} per payment, ${daily} in any 24 hours): with the guardian's co-signature it can be sent. Ask the guardian to approve it (azeth_transfer sends the request automatically when no guardian key is configured; the guardian approves with azeth_guardian_approve; you complete with azeth_guardian_status).`
+    : ` It is also above the guardian tier (up to ${cap} per payment, ${daily} in any 24 hours): not even the guardian's co-signature allows it.`;
 }
 
 /** Maximum unix-seconds timestamp representable by a JS Date (8.64e15 ms / 1000). */
@@ -292,38 +318,28 @@ export function guardianRequiredError(
     lines.push('To fix:');
     lines.push('1. Run azeth_get_guardrails to see the guardian address for your account');
     lines.push('2. Verify AZETH_GUARDIAN_KEY derives to that same address');
-    lines.push('3. If mismatched, update AZETH_GUARDIAN_KEY or change your account guardian via proposeGuardrailChange (24h timelock)');
-  } else if (hasGuardianKey && !hasAutoSign) {
-    // Key is available but auto-sign is off — explain how to enable or use XMTP
-    lines.push('AZETH_GUARDIAN_KEY is set but AZETH_GUARDIAN_AUTO_SIGN is not enabled.');
-    lines.push('The guardian must explicitly approve this operation.');
-    lines.push('');
-    lines.push('Options:');
-    lines.push('1. Enable auto-signing: set AZETH_GUARDIAN_AUTO_SIGN=true in your environment');
-    lines.push('   (All operations exceeding standard limits will be auto-approved)');
-    lines.push('');
-    lines.push('2. Use XMTP interactive approval: the guardian reviews and approves via azeth_guardian_approve');
-    lines.push('   (Requires XMTP to be configured on both agent and guardian sides)');
-    lines.push('');
-    lines.push('3. Split into smaller transactions within your standard limits');
+    lines.push('3. If mismatched, update AZETH_GUARDIAN_KEY, or change the guardian with azeth_propose_limits (24-hour delay; the current guardian can veto it)');
   } else {
-    // No guardian key at all
-    lines.push('Note: self-guardian accounts (guardian == owner) co-sign automatically — seeing this');
-    lines.push('error means your account has a DISTINCT guardian address that must approve.');
-    lines.push('');
     lines.push('How to resolve:');
     lines.push('');
-    lines.push('Option 1 (recommended): Set AZETH_GUARDIAN_KEY + AZETH_GUARDIAN_AUTO_SIGN=true');
-    lines.push('  - AZETH_GUARDIAN_KEY: the guardian\'s private key (for auto co-signing)');
-    lines.push('  - AZETH_GUARDIAN_AUTO_SIGN=true: enables automatic approval');
-    lines.push('  - The key must correspond to the guardian address in your account guardrails');
-    lines.push('  - Check your guardian address with: azeth_get_guardrails');
+    lines.push('Option 1 (recommended): ask the guardian to approve this one operation. Nothing is shared: the guardian signs');
+    lines.push('  with its own key, in its own process.');
+    lines.push('  - azeth_transfer and the whitelist tools send the request over XMTP automatically when this process has no');
+    lines.push('    guardian key with auto-sign; the result is "waiting_for_guardian" with a request_id.');
+    lines.push('  - The guardian reviews what it signs (recipient, amount in dollars, account) and approves with azeth_guardian_approve.');
+    lines.push('  - You complete with azeth_guardian_status { "request_id": "..." }: the co-signed operation is checked and sent.');
+    lines.push('  - Needs XMTP on both sides (XMTP_ENCRYPTION_KEY, same XMTP_ENV); the guardian must have used XMTP once with its key.');
     lines.push('');
-    lines.push('Option 2: Set AZETH_GUARDIAN_KEY only (interactive mode)');
-    lines.push('  - Guardian reviews each operation via XMTP (azeth_guardian_approve)');
-    lines.push('  - Requires XMTP configuration on both sides');
+    lines.push('Option 2: stay within the standard limits (split into smaller amounts, or wait for older spending to leave the');
+    lines.push('  24-hour window), or raise the limits with azeth_propose_limits (takes effect after 24 hours; the guardian can veto it).');
     lines.push('');
-    lines.push('Option 3: Lower your spending limits or split into smaller transactions');
+    lines.push('Option 3 (tests only, or a guardian service you run separately): AZETH_GUARDIAN_KEY + AZETH_GUARDIAN_AUTO_SIGN=true');
+    lines.push('  makes this process co-sign every operation itself. WARNING: an account whose guardian key sits beside its owner');
+    lines.push('  key is unprotected — whoever obtains this process\'s keys can spend up to the guardian-tier limits.');
+    if (hasGuardianKey) {
+      lines.push('');
+      lines.push('Note: AZETH_GUARDIAN_KEY is set here without AZETH_GUARDIAN_AUTO_SIGN=true, so this process does not co-sign.');
+    }
     if (details.guardianAddress) {
       lines.push('');
       lines.push(`Guardian address: ${details.guardianAddress}`);

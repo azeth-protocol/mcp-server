@@ -9,7 +9,7 @@ Version 0.3.0 is a breaking release for the v2.0 contracts and runs on testnets 
 ## Quick Install
 
 ```bash
-npm install -g @azeth/mcp-server@0.3.0
+npm install -g @azeth/mcp-server@0.3.1
 ```
 
 Add to your MCP client configuration:

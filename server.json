@@ -1,17 +1,17 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.azeth-protocol/mcp-server",
-  "description": "37 tools: agent accounts with contract-enforced spending limits, x402 payments, seller ratings",
+  "description": "44 tools: agent accounts with contract-enforced spending limits, x402 payments, seller ratings",
   "repository": {
     "url": "https://github.com/azeth-protocol/mcp-server",
     "source": "github"
   },
-  "version": "0.3.0",
+  "version": "0.3.1",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "@azeth/mcp-server",
-      "version": "0.3.0",
+      "version": "0.3.1",
       "transport": {
         "type": "stdio"
       },
@@ -25,7 +25,7 @@
         },
         {
           "name": "AZETH_CHAIN",
-          "description": "Target chain: baseSepolia (default), ethereumSepolia or arcTestnet. Version 0.3.0 runs on testnets only; base and ethereum are accepted but have no deployment.",
+          "description": "Target chain: baseSepolia (default), ethereumSepolia or arcTestnet. Version 0.3.1 runs on testnets only; base and ethereum are accepted but have no deployment.",
           "isRequired": false,
           "format": "string",
           "isSecret": false

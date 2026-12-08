@@ -35,7 +35,7 @@ function settlementFields(r: { paymentMade: boolean; txHash?: `0x${string}`; set
 }
 
 /** Which payment path was used, in plain words, plus slot details for a reserved-slot payment. */
-function pathFields(r: { paymentMethod: string; slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; note?: string } }) {
+function pathFields(r: { paymentMethod: string; slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; releaseTxHashes?: `0x${string}`[]; note?: string } }) {
   const paymentPath = ({
     'smart-account': 'module',          // PaymentAgreementModule.pay(token, payee, amount) from the smart account
     'smart-account-slot': 'slot',       // reserved payment slot: standard EIP-3009 authorisation from the smart account
@@ -52,6 +52,10 @@ function pathFields(r: { paymentMethod: string; slot?: { batchId: bigint; index:
         index: r.slot.index.toString(),
         reused: r.slot.reused,
         ...(r.slot.reservationTxHash ? { reservationTxHash: r.slot.reservationTxHash } : {}),
+        ...(r.slot.releaseTxHashes ? {
+          releasedExpiredBatches: r.slot.releaseTxHashes,
+          releaseNote: 'Expired payment-slot batches were released first to make room in the 24-hour window for this reservation.',
+        } : {}),
         ...(r.slot.note ? { note: r.slot.note } : {}),
       },
     } : {}),

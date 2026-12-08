@@ -14,26 +14,29 @@ import { success, error, handleError, formatUSD } from '../utils/response.js';
 const CHAIN_DESCRIPTION = 'Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases).';
 const NATIVE = '0x0000000000000000000000000000000000000000' as const;
 
-/** Build the guardian's clients from AZETH_GUARDIAN_KEY (the guardian's own key; never logged, never echoed).
- *  Refuses when it is missing or equal to the owner key AZETH_PRIVATE_KEY. */
-export function guardianContextFromEnv(chain: SupportedChainName): ReturnType<typeof createGuardianContext> {
-  const guardianKey = process.env['AZETH_GUARDIAN_KEY']?.trim();
+/** Build the guardian's clients (the key is never logged, never echoed).
+ *
+ *  Key: AZETH_GUARDIAN_KEY when set, otherwise this process's own key (AZETH_PRIVATE_KEY) — a guardian that also runs
+ *  its own identity with one key can guard other accounts with it. The SDK then checks on-chain that the key is the
+ *  TARGET account's guardian and refuses when it is the target account's owner (nothing is sent in either case). */
+export function guardianContextFromEnv(chain: SupportedChainName): ReturnType<typeof createGuardianContext> & { keySource: 'AZETH_GUARDIAN_KEY' | 'AZETH_PRIVATE_KEY' } {
+  const explicit = process.env['AZETH_GUARDIAN_KEY']?.trim();
+  const own = process.env['AZETH_PRIVATE_KEY']?.trim();
+  const keySource = explicit ? 'AZETH_GUARDIAN_KEY' : 'AZETH_PRIVATE_KEY';
+  const guardianKey = explicit || own;
   if (!guardianKey) {
     throw new AzethError(
-      'AZETH_GUARDIAN_KEY is not set. Guardian actions are direct calls signed by the guardian\'s own key (not the owner key).',
+      'No key: set AZETH_GUARDIAN_KEY (or AZETH_PRIVATE_KEY when this process\'s own key is the guardian). Guardian actions are direct calls signed by the guardian\'s key.',
       'UNAUTHORIZED',
     );
   }
   if (!/^0x[0-9a-fA-F]{64}$/.test(guardianKey)) {
-    throw new AzethError('AZETH_GUARDIAN_KEY is malformed. Must be 0x-prefixed followed by 64 hex characters.', 'UNAUTHORIZED');
+    throw new AzethError(`${keySource} is malformed. Must be 0x-prefixed followed by 64 hex characters.`, 'UNAUTHORIZED');
   }
-  const ownerKey = process.env['AZETH_PRIVATE_KEY']?.trim();
-  return createGuardianContext({
-    chain,
-    guardianKey: guardianKey as `0x${string}`,
-    ownerKey: ownerKey && /^0x[0-9a-fA-F]{64}$/.test(ownerKey) ? ownerKey as `0x${string}` : undefined,
-    rpcUrl: process.env[RPC_ENV_KEYS[chain]],
-  });
+  return {
+    ...createGuardianContext({ chain, guardianKey: guardianKey as `0x${string}`, rpcUrl: process.env[RPC_ENV_KEYS[chain]] }),
+    keySource,
+  };
 }
 
 /** Resolve "ETH"/"native", "USDC" or an address to a token address for evacuation. */
@@ -56,8 +59,9 @@ export function registerGuardianActionTools(server: McpServer): void {
         'Use this when: azeth_guardian_watch reports a pending change you did not approve (higher limits, a new guardian,',
         'a new emergency address). Works during the 24-hour delay and after it, until the owner executes the change.',
         '',
-        'Signed by AZETH_GUARDIAN_KEY (the guardian\'s own key; must not be the owner key). A direct transaction: the',
-        'guardian pays its own gas, no bundler, no UserOperation. Simulated first; nothing is sent if it would fail.',
+        'Signed by the guardian key: AZETH_GUARDIAN_KEY, or this process\'s own key when that is the account\'s guardian. Refused',
+        'when the key is not the account\'s guardian or is the account\'s owner. A direct transaction: the guardian pays its own',
+        'gas, no bundler, no UserOperation. Simulated first; nothing is sent if it would fail.',
         '',
         'Example: { "account": "0x1234...abcd" }',
       ].join('\n'),
@@ -90,8 +94,8 @@ export function registerGuardianActionTools(server: McpServer): void {
         'Use this when: the owner key may be compromised. Run once per token ("ETH"/native, "USDC", or a token address).',
         'The destination is fixed on-chain (emergencyWithdrawTo); this tool cannot send anywhere else.',
         '',
-        'Signed by AZETH_GUARDIAN_KEY (the guardian\'s own key; must not be the owner key). A direct transaction paid',
-        'by the guardian. Simulated first.',
+        'Signed by the guardian key: AZETH_GUARDIAN_KEY, or this process\'s own key when that is the account\'s guardian.',
+        'Refused when the key is not the account\'s guardian or is its owner. A direct transaction paid by the guardian. Simulated first.',
         '',
         'Example: { "account": "0x1234...abcd", "token": "USDC" }',
       ].join('\n'),
@@ -171,7 +175,7 @@ export function registerGuardianActionTools(server: McpServer): void {
             ...(c.proposed ? {} : { note: 'Proposed values not found in the scanned blocks; only the change hash is known.' }),
           })),
           clear: accounts.filter((a) => !pendingSet.has(a.toLowerCase())),
-          ...(changes.some((c) => c.status !== 'expired') ? { action: 'Veto unwanted changes with azeth_guardian_veto (needs AZETH_GUARDIAN_KEY).' } : {}),
+          ...(changes.some((c) => c.status !== 'expired') ? { action: 'Veto unwanted changes with azeth_guardian_veto (signed by AZETH_GUARDIAN_KEY, or by this process\'s own key when it is the guardian).' } : {}),
         });
       } catch (err) {
         return handleError(err);

@@ -5,6 +5,7 @@ import { getNativeSymbol } from '@azeth/common';
 import { createClient, resolveChain, validateAddress } from '../utils/client.js';
 import { resolveAddress, resolveSmartAccount } from '../utils/resolve.js';
 import { success, error, handleError, guardianRequiredError, needsGuardianCosign, nativeTokenLabel } from '../utils/response.js';
+import { autoSignConfigured, isGuardianSatisfiable, waitingForGuardian } from '../utils/guardian-request.js';
 
 /** Register the azeth_transfer MCP tool */
 export function registerTransferTools(server: McpServer): void {
@@ -29,6 +30,10 @@ export function registerTransferTools(server: McpServer): void {
         'Limits: per transaction and in the last 24 hours. On-chain, a transfer over a limit is included, fails, and pays',
         'its fee from the fee budget. This tool simulates the transfer first and does not send one that would fail (no fee);',
         'if one is included and fails anyway, the result is OPERATION_REVERTED: its fee was paid, nothing else moved.',
+        'Above the per-payment cap or the 24-hour limit but inside the guardian tier (or at a stale price), and with no guardian',
+        'key configured here, the tool asks the account\'s guardian to approve this exact transfer over XMTP and returns',
+        'status "waiting_for_guardian" with a request_id (nothing sent yet). The guardian approves with azeth_guardian_approve;',
+        'you complete with azeth_guardian_status { request_id }.',
         'For ETH transfers, omit the token parameter. For ERC-20 tokens, provide the token contract address AND decimals.',
         'The amount is in human-readable units (e.g., "1.5" for 1.5 ETH or "100" for 100 USDC).',
         'The sender account is determined by the AZETH_PRIVATE_KEY environment variable.',
@@ -53,11 +58,14 @@ export function registerTransferTools(server: McpServer): void {
       }
 
       let client;
+      // Kept for the guardian-approval path in the catch block
+      let toResolved: Awaited<ReturnType<typeof resolveAddress>> | undefined;
+      let fromAccount: `0x${string}` | undefined;
+      let amount: bigint | undefined;
       try {
         client = await createClient(args.chain);
 
         // Resolve "to": address, name, "me", "#N"
-        let toResolved;
         try {
           toResolved = await resolveAddress(args.to, client, 'account');
         } catch (resolveErr) {
@@ -65,7 +73,6 @@ export function registerTransferTools(server: McpServer): void {
         }
 
         // Resolve smartAccount: address, name, "#N"
-        let fromAccount: `0x${string}` | undefined;
         if (args.smartAccount) {
           try {
             fromAccount = await resolveSmartAccount(args.smartAccount, client);
@@ -76,7 +83,6 @@ export function registerTransferTools(server: McpServer): void {
 
         const tokenAddress = args.token as `0x${string}` | undefined;
         const decimals = args.decimals ?? 18;
-        let amount: bigint;
         try {
           amount = tokenAddress
             ? parseUnits(args.amount, decimals)
@@ -184,6 +190,32 @@ export function registerTransferTools(server: McpServer): void {
           { txHash: result.txHash },
         );
       } catch (err) {
+        // Above the standard limits but inside the guardian tier (or a stale price), and this process does not
+        // co-sign itself: ask the guardian to approve this exact transfer (no key is shared).
+        if (client && toResolved && amount !== undefined && isGuardianSatisfiable(err) && !autoSignConfigured()) {
+          try {
+            const req = await client.requestTransferCosignature(
+              { to: toResolved.address, amount, token: args.token as `0x${string}` | undefined },
+              fromAccount,
+            );
+            return waitingForGuardian(req, {
+              refusedBecause: err instanceof Error ? err.message : String(err),
+              to: toResolved.address,
+              amount: args.amount,
+              token: args.token ? args.token : getNativeSymbol(resolveChain(args.chain)),
+            });
+          } catch (reqErr) {
+            const why = reqErr instanceof Error ? reqErr.message : String(reqErr);
+            return guardianRequiredError(
+              `${err instanceof Error ? err.message : 'Transfer amount exceeds your standard spending limit.'} The approval request could not be sent to the guardian: ${why}`,
+              {
+                operation: 'transfer',
+                amount: `${args.amount} ${args.token ? 'tokens' : getNativeSymbol(resolveChain(args.chain))}`,
+                limit: 'Check with azeth_get_guardrails',
+              },
+            );
+          }
+        }
         if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Transfer amount exceeds your standard spending limit.',

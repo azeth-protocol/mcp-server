@@ -1,15 +1,51 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createClient } from '../utils/client.js';
-import { success, error, handleError } from '../utils/response.js';
+import { success, error, handleError, formatUSD } from '../utils/response.js';
+import { AzethError } from '@azeth/common';
 import {
-  tryParseGuardianRequest,
   tryParseGuardianResponse,
   getPendingApproval,
   combineCosignedSignature,
-  type GuardianApprovalRequest,
-  type GuardianApprovalResponse,
+  type GuardianRequestReview,
+  type InboxGuardianRequest,
 } from '@azeth/sdk';
+
+/** The guardian's check of a request in plain fields (decoded from the operation, not from the requester's text). */
+function presentReview(review: GuardianRequestReview): Record<string, unknown> {
+  const a = review.action;
+  return {
+    account: review.account,
+    verified: review.verified,
+    ...(review.problems.length > 0 ? { problems: review.problems } : {}),
+    ...(a ? {
+      action: {
+        kind: a.kind,
+        ...(a.recipient ? { recipient: a.recipient } : {}),
+        ...(a.token ? { token: a.token } : {}),
+        ...(a.amount !== undefined ? { amount: a.amount.toString() } : {}),
+        ...(a.amountFormatted ? { amountFormatted: a.amountFormatted } : {}),
+        ...(review.usdValue !== undefined ? { usdValue: formatUSD(review.usdValue) } : {}),
+        target: a.target,
+      },
+    } : {}),
+    ...(review.validUntil !== undefined ? { validUntil: new Date(Number(review.validUntil) * 1000).toISOString() } : {}),
+    userOpHash: review.userOpHash,
+  };
+}
+
+function presentRequest(r: InboxGuardianRequest): Record<string, unknown> {
+  return {
+    requestId: r.request.requestId,
+    from: r.from,
+    ...presentReview(r.review),
+    reason: r.request.reason,
+    requesterDescription: r.request.operation.description,
+    limits: r.request.limits,
+    expiresAt: r.request.expiresAt,
+    ...(r.answered ? { answered: r.answered } : {}),
+  };
+}
 
 /** Register guardian approval MCP tools: azeth_guardian_approve, azeth_guardian_status */
 export function registerGuardianApprovalTools(server: McpServer): void {
@@ -20,21 +56,23 @@ export function registerGuardianApprovalTools(server: McpServer): void {
     'azeth_guardian_approve',
     {
       description: [
-        'Review and approve or reject guardian approval requests from agents you protect.',
+        'GUARDIAN tool: review and approve or reject co-signature requests from accounts you guard.',
         '',
-        'Azeth smart accounts have a guardian who co-signs high-value operations.',
-        'When an agent exceeds its autonomous spending limits, it sends you (the guardian)',
-        'an approval request via XMTP. Use this tool to review and respond to those requests.',
+        'When an account\'s operation needs its guardian (above the per-payment cap or the 24-hour limit but inside the',
+        'guardian tier, a whitelist addition, a stale price), the owner\'s tools send the guardian a request over XMTP that',
+        'carries the complete operation. This tool checks each request BEFORE anything is signed: it recomputes the hash',
+        'from the operation, decodes what the operation does (recipient, amount, token; dollar value from the',
+        'GuardianModule), checks the operation is still valid, that your key is the account\'s guardian on-chain and is',
+        'not its owner, and that the request came from the account\'s owner. Only a verified request can be approved.',
         '',
         'Three modes:',
-        '  1. No request_id: Lists all pending guardian approval requests from your XMTP inbox',
-        '  2. request_id + decision "approve": Co-signs the userOpHash (the guardian part of the co-signed form) and sends approval via XMTP',
-        '  3. request_id + decision "reject": Sends rejection with optional reason via XMTP',
+        '  1. No request_id: lists open requests with the decoded action and "verified" (plus problems, if any)',
+        '  2. request_id + decision "approve": signs the verified operation hash with the guardian key and sends it back',
+        '  3. request_id + decision "reject": sends a rejection with an optional reason (nothing is signed)',
         '',
-        'When approving, this tool signs the userOpHash with your AZETH_PRIVATE_KEY (which is',
-        'the guardian key on your MCP instance) and sends the signature back to the requesting agent.',
-        '',
-        'Returns: List of pending requests (mode 1), or confirmation of approve/reject (mode 2/3).',
+        'Key: AZETH_GUARDIAN_KEY when it is the account\'s guardian, else this process\'s own key (AZETH_PRIVATE_KEY) when',
+        'that is. Requests arrive at the XMTP inbox of this process\'s own key, so run the guardian with its guardian key as',
+        'AZETH_PRIVATE_KEY (a key that owns other accounts may guard this one).',
         '',
         'Example (list): { }',
         'Example (approve): { "request_id": "abc-123", "decision": "approve" }',
@@ -42,14 +80,15 @@ export function registerGuardianApprovalTools(server: McpServer): void {
       ].join('\n'),
       inputSchema: z.object({
         request_id: z.string().optional().describe(
-          'The request ID to approve or reject. If omitted, lists all pending guardian approval requests from your XMTP messages.',
+          'The request ID to approve or reject. If omitted, lists the open guardian approval requests in your XMTP inbox.',
         ),
         decision: z.enum(['approve', 'reject']).optional().describe(
           'Decision: "approve" to co-sign the operation, "reject" to deny it. Required when request_id is provided.',
         ),
-        reason: z.string().optional().describe(
+        reason: z.string().max(500).optional().describe(
           'Optional reason for rejection. Only used when decision is "reject".',
         ),
+        include_closed: z.boolean().optional().describe('List also answered and expired requests (default false).'),
         chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
       }),
     },
@@ -59,75 +98,19 @@ export function registerGuardianApprovalTools(server: McpServer): void {
         client = await createClient(args.chain);
 
         if (!args.request_id) {
-          // ── Mode 1: List pending requests from XMTP ──
-          const conversations = await client.getConversations();
-          const pendingRequests: Array<{
-            requestId: string;
-            from: string;
-            account: string;
-            operation: GuardianApprovalRequest['operation'];
-            reason: string;
-            limits: GuardianApprovalRequest['limits'];
-            expiresAt: string;
-            userOpHash: string;
-          }> = [];
-
-          for (const conv of conversations) {
-            try {
-              const messages = await client.getMessages(conv.peerAddress as `0x${string}`, 20);
-              for (const msg of messages) {
-                const parsed = tryParseGuardianRequest(msg.content);
-                if (!parsed) continue;
-
-                // Skip expired requests
-                const expiresAtMs = new Date(parsed.expiresAt).getTime();
-                if (Date.now() > expiresAtMs) continue;
-
-                pendingRequests.push({
-                  requestId: parsed.requestId,
-                  from: conv.peerAddress,
-                  account: parsed.account,
-                  operation: parsed.operation,
-                  reason: parsed.reason,
-                  limits: parsed.limits,
-                  expiresAt: parsed.expiresAt,
-                  userOpHash: parsed.userOpHash,
-                });
-              }
-            } catch {
-              // Skip conversations that fail to load
-            }
-          }
-
-          if (pendingRequests.length === 0) {
-            return success({
-              message: 'No pending guardian approval requests found.',
-              pendingCount: 0,
-              requests: [],
-            });
-          }
-
+          // ── Mode 1: list requests with the guardian's own check of each ──
+          const all = await client.listGuardianRequests();
+          const nowSec = BigInt(Math.floor(Date.now() / 1000));
+          const shown = all.filter((r) => args.include_closed || (!r.answered && !(r.review.validUntil !== undefined && r.review.validUntil <= nowSec)));
           return success({
-            message: `Found ${pendingRequests.length} pending guardian approval request(s).`,
-            pendingCount: pendingRequests.length,
-            requests: pendingRequests.map(r => ({
-              requestId: r.requestId,
-              from: r.from ? `${r.from.slice(0, 6)}...${r.from.slice(-4)}` : undefined,
-              account: r.account ? `${r.account.slice(0, 6)}...${r.account.slice(-4)}` : undefined,
-              operationType: r.operation.type,
-              description: r.operation.description,
-              amount: r.operation.amount,
-              usdValue: r.operation.usdValue,
-              to: r.operation.to,
-              reason: r.reason,
-              expiresAt: r.expiresAt,
-              limits: r.limits,
-            })),
-            hint: 'To approve: { "request_id": "<id>", "decision": "approve" }. To reject: { "request_id": "<id>", "decision": "reject", "reason": "..." }',
+            message: shown.length === 0
+              ? 'No open guardian approval requests found.'
+              : `Found ${shown.length} guardian approval request(s). Approve only what you checked: "action" is decoded from the operation itself.`,
+            pendingCount: shown.length,
+            requests: shown.map((r) => presentRequest(r)),
+            ...(shown.length > 0 ? { hint: 'To approve: { "request_id": "<id>", "decision": "approve" }. To reject: { "request_id": "<id>", "decision": "reject", "reason": "..." }' } : {}),
           });
         }
-
-        // ── Mode 2/3: Approve or reject a specific request ──
 
         if (!args.decision) {
           return error(
@@ -136,110 +119,25 @@ export function registerGuardianApprovalTools(server: McpServer): void {
           );
         }
 
-        // Find the request in XMTP messages
-        let foundRequest: GuardianApprovalRequest | null = null;
-        let senderAddress: `0x${string}` | null = null;
-
-        const conversations = await client.getConversations();
-        for (const conv of conversations) {
-          try {
-            const messages = await client.getMessages(conv.peerAddress as `0x${string}`, 20);
-            for (const msg of messages) {
-              const parsed = tryParseGuardianRequest(msg.content);
-              if (parsed && parsed.requestId === args.request_id) {
-                foundRequest = parsed;
-                senderAddress = conv.peerAddress as `0x${string}`;
-                break;
-              }
-            }
-            if (foundRequest) break;
-          } catch {
-            // Skip conversations that fail to load
-          }
-        }
-
-        if (!foundRequest || !senderAddress) {
-          return error(
-            'SERVICE_NOT_FOUND',
-            'Guardian approval request not found or expired. Use this tool without request_id to list pending requests.',
-          );
-        }
-
-        // Check expiry
-        const expiresAtMs = new Date(foundRequest.expiresAt).getTime();
-        if (Date.now() > expiresAtMs) {
-          return error(
-            'SESSION_EXPIRED',
-            `Guardian approval request "${args.request_id}" has expired. The agent will need to retry the operation.`,
-          );
-        }
-
         if (args.decision === 'approve') {
-          // Sign the userOpHash with the guardian's private key (AZETH_PRIVATE_KEY)
-          const privateKey = process.env['AZETH_PRIVATE_KEY'];
-          if (!privateKey) {
-            return error(
-              'UNAUTHORIZED',
-              'AZETH_PRIVATE_KEY is required to sign guardian approvals.',
-            );
-          }
-
-          // Dynamic import to avoid top-level viem dependency
-          const { privateKeyToAccount } = await import('viem/accounts');
-          const guardianAccount = privateKeyToAccount(privateKey as `0x${string}`);
-
-          // Sign the userOpHash with EIP-191 personal sign (matching GuardianModule expectations)
-          const signature = await guardianAccount.signMessage({
-            message: { raw: foundRequest.userOpHash as `0x${string}` },
-          });
-
-          // Send approval response via XMTP
-          const response: GuardianApprovalResponse = {
-            type: 'azeth:guardian_response',
-            version: '1.0',
+          const r = await client.approveGuardianRequest(args.request_id);
+          return success({
+            message: `Approved guardian request "${args.request_id}". The guardian signature was sent to ${r.sentTo} over XMTP; the owner completes it with azeth_guardian_status.`,
             requestId: args.request_id,
             decision: 'approved',
-            signature: signature as `0x${string}`,
-          };
-
-          await client.sendMessage({
-            to: senderAddress,
-            content: JSON.stringify(response),
-          });
-
-          return success({
-            message: `Approved guardian request "${args.request_id}". Signature sent to ${senderAddress} via XMTP.`,
-            requestId: args.request_id,
-            decision: 'approved',
-            operation: foundRequest.operation.description,
-            account: foundRequest.account,
-            sentTo: senderAddress,
-          });
-        } else {
-          // Reject — send rejection response via XMTP
-          const response: GuardianApprovalResponse = {
-            type: 'azeth:guardian_response',
-            version: '1.0',
-            requestId: args.request_id,
-            decision: 'rejected',
-            reason: args.reason,
-          };
-
-          await client.sendMessage({
-            to: senderAddress,
-            content: JSON.stringify(response),
-          });
-
-          return success({
-            message: `Rejected guardian request "${args.request_id}".${args.reason ? ` Reason: ${args.reason}` : ''}`,
-            requestId: args.request_id,
-            decision: 'rejected',
-            reason: args.reason ?? 'No reason provided',
-            operation: foundRequest.operation.description,
-            account: foundRequest.account,
-            sentTo: senderAddress,
+            ...presentReview(r.review),
+            sentTo: r.sentTo,
           });
         }
+        const r = await client.rejectGuardianRequest(args.request_id, args.reason);
+        return success({
+          message: `Rejected guardian request "${args.request_id}".${args.reason ? ` Reason: ${args.reason}` : ''}`,
+          requestId: args.request_id,
+          decision: 'rejected',
+          reason: args.reason ?? 'No reason provided',
+          ...presentReview(r.review),
+          sentTo: r.sentTo,
+        });
       } catch (err) {
         return handleError(err);
       } finally {
@@ -255,20 +153,23 @@ export function registerGuardianApprovalTools(server: McpServer): void {
     'azeth_guardian_status',
     {
       description: [
-        'Check the status of a pending guardian approval request.',
+        'OWNER tool: check and complete a guardian approval request.',
         '',
-        'Use this when: You previously submitted an operation that required guardian co-signature',
-        'and received a timeout with a request_id. This tool checks if the guardian has since',
-        'responded via XMTP.',
+        'Use this when: azeth_transfer or a whitelist tool returned "waiting_for_guardian" with a request_id. When the',
+        'guardian has approved, this tool checks the returned signature against the account\'s guardian on-chain,',
+        'simulates the co-signed operation and sends it (the same pre-flight as every operation: nothing is sent when it',
+        'would fail).',
         '',
         'Status outcomes:',
-        '  - "approved": Guardian approved. Returns the guardian signature.',
-        '    Retry your original operation — it will now succeed with the guardian co-signature.',
-        '  - "rejected": Guardian rejected with a reason.',
-        '  - "pending": Guardian has not responded yet. Check again later.',
-        '  - "expired": Request expired after 5 minutes. Retry your original operation.',
+        '  - "submitted": the guardian approved and the operation is on-chain (txHash).',
+        '  - "pending": the guardian has not answered yet. Nothing was sent. Check again later.',
+        '  - "rejected": the guardian rejected (with a reason). Nothing was sent.',
+        '  - "expired": the request expired (about 23 minutes) or another operation of the account was sent meanwhile.',
+        '    Repeat the original operation to send a new request.',
         '',
-        'Returns: Current status and relevant details (signature if approved, reason if rejected).',
+        'Requests are stored in AZETH_GUARDIAN_REQUEST_DIR (default ~/.azeth/guardian-requests) and survive restarts.',
+        '',
+        'Returns: Current status and relevant details.',
         '',
         'Example: { "request_id": "abc-123" }',
       ].join('\n'),
@@ -280,6 +181,39 @@ export function registerGuardianApprovalTools(server: McpServer): void {
     async (args) => {
       let client;
       try {
+        // Requests sent by the tools are stored persistently: complete them (send once approved)
+        client = await createClient(args.chain);
+        try {
+          const r = await client.completeGuardianCosignature(args.request_id);
+          switch (r.status) {
+            case 'submitted':
+              return success({
+                requestId: r.requestId, status: 'submitted', account: r.account, operation: r.operation, txHash: r.txHash,
+                message: 'The guardian approved; the co-signed operation was checked (simulated) and sent. It is on-chain.',
+              }, { txHash: r.txHash });
+            case 'waiting':
+              return success({
+                requestId: r.requestId, status: 'pending', account: r.account, guardian: r.guardian, operation: r.operation, expiresAt: r.expiresAt,
+                message: 'The guardian has not answered yet. Nothing was sent. Check again later (the guardian uses azeth_guardian_approve).',
+              });
+            case 'rejected':
+              return success({
+                requestId: r.requestId, status: 'rejected', account: r.account, operation: r.operation, reason: r.reason,
+                message: `The guardian rejected the request.${r.reason ? ` Reason: ${r.reason}` : ''} Nothing was sent.`,
+              });
+            case 'expired':
+              return success({
+                requestId: r.requestId, status: 'expired', account: r.account, operation: r.operation, reason: r.reason,
+                message: `The request can no longer be completed: ${r.reason}. Nothing was sent.`,
+              });
+          }
+        } catch (completeErr) {
+          const notStored = completeErr instanceof AzethError && completeErr.code === 'INVALID_INPUT'
+            && /No guardian request/.test(completeErr.message);
+          if (!notStored) return handleError(completeErr);
+          // Not a stored request: fall through to the in-process store of requestGuardianApproval()
+        }
+
         // Check in-memory pending approvals store first
         const pending = getPendingApproval(args.request_id);
 
@@ -324,7 +258,6 @@ export function registerGuardianApprovalTools(server: McpServer): void {
         }
 
         // Status is 'pending' — check XMTP for new response
-        client = await createClient(args.chain);
 
         const messages = await client.getMessages(pending.guardianAddress, 20);
         for (const msg of messages) {

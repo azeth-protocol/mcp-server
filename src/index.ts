@@ -11,11 +11,12 @@ import { registerMessagingTools } from './tools/messaging.js';
 import { registerGuardianTools } from './tools/guardian.js';
 import { registerGuardianApprovalTools } from './tools/guardian-approval.js';
 import { registerGuardianActionTools } from './tools/guardian-actions.js';
+import { registerLimitTools } from './tools/limits.js';
 import { createRateLimiter, wrapServerWithRateLimit } from './utils/rate-limit.js';
 import { ensurePrivateKey } from './utils/auto-key.js';
 
 const SERVER_NAME = '@azeth/mcp-server';
-const SERVER_VERSION = '0.3.0';
+const SERVER_VERSION = '0.3.1';
 
 /** Create and configure the Azeth MCP server with all Phase 0 tools */
 function createServer(): McpServer {
@@ -43,6 +44,7 @@ function createServer(): McpServer {
   registerGuardianTools(rateLimitedServer);
   registerGuardianApprovalTools(rateLimitedServer);
   registerGuardianActionTools(rateLimitedServer);
+  registerLimitTools(rateLimitedServer);
 
   return server;
 }

@@ -51,21 +51,41 @@ describe('guardian action tools (veto, evacuate, watch)', () => {
     expect(text).not.toContain(GUARDIAN_KEY.slice(2));
   });
 
-  it('refuses without AZETH_GUARDIAN_KEY (nothing sent)', async () => {
+  it('refuses without any key (nothing sent)', async () => {
     delete process.env['AZETH_GUARDIAN_KEY'];
+    delete process.env['AZETH_PRIVATE_KEY'];
     const { parsed, isError } = parse(await server.tools.get('azeth_guardian_veto')!.handler({ account: ACCOUNT }));
     expect(isError).toBe(true);
     expect(parsed.error.code).toBe('UNAUTHORIZED');
     expect(vetoGuardrailChange).not.toHaveBeenCalled();
   });
 
-  it('refuses when the guardian key is the owner key', async () => {
+  it('refuses when the guardian key is the owner key of the target account (decided on-chain by the SDK)', async () => {
     process.env['AZETH_GUARDIAN_KEY'] = OWNER_KEY;
+    const { AzethError } = await import('@azeth/common');
+    vi.mocked(guardianEvacuate).mockRejectedValue(new AzethError(`The guardian key is the owner key of ${ACCOUNT}. Nothing was sent.`, 'UNAUTHORIZED'));
     const { text, parsed } = parse(await server.tools.get('azeth_guardian_evacuate')!.handler({ account: ACCOUNT, token: 'USDC' }));
     expect(parsed.error.code).toBe('UNAUTHORIZED');
     expect(parsed.error.message).toContain('owner key');
     expect(text).not.toContain(OWNER_KEY.slice(2));
-    expect(guardianEvacuate).not.toHaveBeenCalled();
+  });
+
+  it('without AZETH_GUARDIAN_KEY the process\'s own key signs (a guardian that also runs its own identity)', async () => {
+    delete process.env['AZETH_GUARDIAN_KEY'];
+    vi.mocked(vetoGuardrailChange).mockResolvedValue({ txHash: TX as `0x${string}`, account: ACCOUNT as `0x${string}`, changeHash: ('0x' + '77'.repeat(32)) as `0x${string}` });
+    const { text, parsed, isError } = parse(await server.tools.get('azeth_guardian_veto')!.handler({ account: ACCOUNT }));
+    expect(isError).toBeUndefined();
+    const { privateKeyToAccount } = await import('viem/accounts');
+    expect(parsed.data.guardian).toBe(privateKeyToAccount(OWNER_KEY as `0x${string}`).address);
+    expect(text).not.toContain(OWNER_KEY.slice(2));
+  });
+
+  it('a guardian key equal to the process key is no longer refused up front (it may guard other accounts)', async () => {
+    process.env['AZETH_GUARDIAN_KEY'] = OWNER_KEY;
+    vi.mocked(vetoGuardrailChange).mockResolvedValue({ txHash: TX as `0x${string}`, account: ACCOUNT as `0x${string}`, changeHash: ('0x' + '77'.repeat(32)) as `0x${string}` });
+    const { isError } = parse(await server.tools.get('azeth_guardian_veto')!.handler({ account: ACCOUNT }));
+    expect(isError).toBeUndefined();
+    expect(vetoGuardrailChange).toHaveBeenCalledOnce();
   });
 
   it('evacuate: resolves the token and reports the amount moved to the fixed emergency address', async () => {

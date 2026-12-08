@@ -5,6 +5,7 @@ import { formatEther } from 'viem';
 import { AzethAccountAbi, GuardianModuleAbi } from '@azeth/common/abis';
 import { createClient, resolveChain, validateAddress } from '../utils/client.js';
 import { resolveSmartAccount } from '../utils/resolve.js';
+import { autoSignConfigured, requestWhitelistApproval, waitingForGuardian } from '../utils/guardian-request.js';
 import { success, error, handleError, guardianRequiredError, formatUSD, needsGuardianCosign } from '../utils/response.js';
 
 /** Register guardian MCP tools: azeth_get_guardrails, azeth_whitelist_protocol */
@@ -19,7 +20,9 @@ export function registerGuardianTools(server: McpServer): void {
         'View the guardian security configuration for a smart account.',
         '',
         'Use this when: You want to check spending limits, token/protocol whitelists,',
-        'spending in the last 24 hours, the gas-fee budget, emergency withdrawal status, or pending guardrail changes.',
+        'spending in the last 24 hours, the gas-fee budget, emergency withdrawal status, pending guardrail changes (with',
+        'the proposed values and the actions available), or the recent payment-slot batches (status "releasable" =',
+        'expired with unused slots to release with azeth_release_payment_slots).',
         '',
         'Returns: Full guardian state including spending limits (USD), whitelisted tokens',
         'and protocols, spending in the rolling 24-hour window ("daily" limit = any 24 hours),',
@@ -91,6 +94,14 @@ export function registerGuardianTools(server: McpServer): void {
           // Native gas-fee budget (validation refuses an op whose worst-case fee exceeds what remains)
           (async () => {
             try { return await client.getFeeBudget(account); } catch { return null; }
+          })(),
+        ]);
+        // Recent payment-slot batches (cheap: one read per batch) and the proposed values of a pending change
+        const [batchList, pendingDecoded] = await Promise.all([
+          (async () => { try { return await client.listPaymentBatches({ account, limit: 10 }); } catch { return null; } })(),
+          (async () => {
+            if (!(pendingChange as { exists: boolean }).exists) return null;
+            try { return await client.getPendingLimitsChange(account); } catch { return null; }
           })(),
         ]);
 
@@ -208,6 +219,33 @@ export function registerGuardianTools(server: McpServer): void {
             readyIn: pc.executeAfter > now
               ? `${Math.ceil(Number(pc.executeAfter - now) / 60)} minutes`
               : 'READY to execute',
+            ...(pendingDecoded?.proposed ? {
+              proposed: {
+                maxTxAmountUSD: formatUSD(pendingDecoded.proposed.maxTxAmountUSD),
+                dailySpendLimitUSD: formatUSD(pendingDecoded.proposed.dailySpendLimitUSD),
+                guardianMaxTxAmountUSD: formatUSD(pendingDecoded.proposed.guardianMaxTxAmountUSD),
+                guardianDailySpendLimitUSD: formatUSD(pendingDecoded.proposed.guardianDailySpendLimitUSD),
+                guardian: pendingDecoded.proposed.guardian,
+                emergencyWithdrawTo: pendingDecoded.proposed.emergencyWithdrawTo,
+              },
+              loosens: pendingDecoded.loosens,
+            } : {}),
+            status: pendingDecoded?.status ?? (pc.executeAfter > now ? 'waiting' : 'executable'),
+            actions: 'Owner: azeth_apply_limits once due, or azeth_cancel_limits_change. Guardian: azeth_guardian_veto.',
+          } : null,
+          paymentSlotBatches: batchList ? {
+            lastBatchId: batchList.lastBatchId.toString(),
+            recent: batchList.batches.map((b) => ({
+              batchId: b.batchId.toString(),
+              status: b.status,
+              slots: b.count,
+              checked: b.released,
+              expiresAt: new Date(Number(b.expiry) * 1000).toISOString(),
+              ...(b.payee ? { payee: b.payee } : {}),
+            })),
+            ...(batchList.batches.some((b) => b.status === 'releasable')
+              ? { releasable: 'Expired batches with unchecked slots: release them with azeth_release_payment_slots to take their unused amount off the 24-hour window.' }
+              : {}),
           } : null,
           pendingEmergencyWithdrawal: pe.exists ? {
             token: pe.token,
@@ -244,8 +282,9 @@ export function registerGuardianTools(server: McpServer): void {
         '',
         'Note: This requires a UserOperation (gas). Only the account owner can modify whitelists.',
         'Whitelisting a protocol allows executor modules to interact with it on your behalf.',
-        'Whitelist additions require guardian co-signature. A distinct guardian approves via',
-        'AZETH_GUARDIAN_KEY + AZETH_GUARDIAN_AUTO_SIGN=true or XMTP.',
+        'Whitelist additions require guardian co-signature. Without a guardian key configured here the tool asks the',
+        'guardian to approve this exact addition over XMTP ("waiting_for_guardian" with a request_id; the guardian approves',
+        'with azeth_guardian_approve; you complete with azeth_guardian_status).',
         'WARNING: a self-guardian account (guardian == owner) is UNPROTECTED: the owner key signs as',
         'its own guardian, so this check (and every spending limit) protects nothing. Check',
         '"protection" via azeth_get_guardrails and set a separate guardian.',
@@ -265,6 +304,7 @@ export function registerGuardianTools(server: McpServer): void {
       }
 
       let client;
+      let whitelistAccount: `0x${string}` | undefined;
       try {
         client = await createClient(args.chain);
 
@@ -278,6 +318,7 @@ export function registerGuardianTools(server: McpServer): void {
         } else {
           account = await client.resolveSmartAccount();
         }
+        whitelistAccount = account;
 
         const txHash = await client.setProtocolWhitelist(
           args.protocol as `0x${string}`,
@@ -310,6 +351,17 @@ export function registerGuardianTools(server: McpServer): void {
         // Whitelist additions need the guardian co-signature: refused before sending (pre-flight decodes
         // UserOpNeedsGuardian).
         if (needsGuardianCosign(err)) {
+          // No guardian key co-signs here: ask the guardian to approve this exact addition (no key is shared)
+          if (client && whitelistAccount && args.allowed && !autoSignConfigured()) {
+            try {
+              return waitingForGuardian(await requestWhitelistApproval(client, 'protocol', args.protocol as `0x${string}`, whitelistAccount));
+            } catch (reqErr) {
+              return guardianRequiredError(
+                `Protocol whitelisting requires guardian co-signature; the approval request could not be sent: ${reqErr instanceof Error ? reqErr.message : String(reqErr)}`,
+                { operation: 'whitelist_protocol' },
+              );
+            }
+          }
           return guardianRequiredError(
             'Protocol whitelisting requires guardian co-signature (guardrail-loosening change).',
             { operation: 'whitelist_protocol' },
