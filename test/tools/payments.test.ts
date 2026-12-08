@@ -255,6 +255,35 @@ describe('payment tools', () => {
       expect(parsed.data.amountFormatted).toBe('0.01 USDC');
     });
 
+    it('says which path paid: a reserved-slot payment reports paymentPath "slot" with the slot', async () => {
+      const mockClient = {
+        address: MOCK_SMART_ACCOUNT,
+        fetch402: vi.fn().mockResolvedValue({
+          paymentMade: true, amount: 10000n, paymentMethod: 'smart-account-slot', settlementVerified: true,
+          txHash: '0x' + 'cd'.repeat(32), slot: { batchId: 3n, index: 4n, reused: true },
+          response: mockResponseWithBody('{"ok":true}', 200),
+        }),
+        destroy: vi.fn(),
+      };
+      mockedCreateClient.mockResolvedValue(mockClient as never);
+
+      const { parsed } = parseResult(await server.tools.get('azeth_pay')!.handler({ chain: 'baseSepolia', url: 'https://api.example.com/data' }));
+      expect(parsed.data).toMatchObject({ paymentPath: 'slot', paymentMethod: 'smart-account-slot', slot: { batchId: '3', index: '4', reused: true } });
+    });
+
+    it('a module payment reports paymentPath "module", an EOA payment "eoa"', async () => {
+      for (const [method, path] of [['smart-account', 'module'], ['x402', 'eoa']] as const) {
+        mockedCreateClient.mockResolvedValue({
+          address: MOCK_SMART_ACCOUNT,
+          fetch402: vi.fn().mockResolvedValue({ paymentMade: true, amount: 1n, paymentMethod: method, response: mockResponseWithBody('{}', 200) }),
+          destroy: vi.fn(),
+        } as never);
+        const { parsed } = parseResult(await server.tools.get('azeth_pay')!.handler({ chain: 'baseSepolia', url: 'https://api.example.com/data' }));
+        expect(parsed.data.paymentPath).toBe(path);
+        expect(parsed.data.slot).toBeUndefined();
+      }
+    });
+
     it('surfaces paymentMethod "agreement" when the SDK reports agreement-granted access (F4)', async () => {
       const mockResponse = mockResponseWithBody('{"price":1777}', 200);
       const mockClient = {

@@ -6,6 +6,7 @@ import {
   tryParseGuardianRequest,
   tryParseGuardianResponse,
   getPendingApproval,
+  combineCosignedSignature,
   type GuardianApprovalRequest,
   type GuardianApprovalResponse,
 } from '@azeth/sdk';
@@ -27,7 +28,7 @@ export function registerGuardianApprovalTools(server: McpServer): void {
         '',
         'Three modes:',
         '  1. No request_id: Lists all pending guardian approval requests from your XMTP inbox',
-        '  2. request_id + decision "approve": Co-signs the userOpHash and sends approval via XMTP',
+        '  2. request_id + decision "approve": Co-signs the userOpHash (the guardian part of the co-signed form) and sends approval via XMTP',
         '  3. request_id + decision "reject": Sends rejection with optional reason via XMTP',
         '',
         'When approving, this tool signs the userOpHash with your AZETH_PRIVATE_KEY (which is',
@@ -49,7 +50,7 @@ export function registerGuardianApprovalTools(server: McpServer): void {
         reason: z.string().optional().describe(
           'Optional reason for rejection. Only used when decision is "reject".',
         ),
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
       }),
     },
     async (args) => {
@@ -273,7 +274,7 @@ export function registerGuardianApprovalTools(server: McpServer): void {
       ].join('\n'),
       inputSchema: z.object({
         request_id: z.string().describe('The guardian approval request ID returned by a previous operation.'),
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
       }),
     },
     async (args) => {
@@ -301,7 +302,7 @@ export function registerGuardianApprovalTools(server: McpServer): void {
         }
 
         if (pending.status === 'approved') {
-          const combinedSignature = (pending.ownerSignature + pending.guardianSignature!.slice(2)) as `0x${string}`;
+          const combinedSignature = combineCosignedSignature(pending.ownerSignature, pending.guardianSignature!);
           return success({
             requestId: args.request_id,
             status: 'approved',
@@ -334,7 +335,7 @@ export function registerGuardianApprovalTools(server: McpServer): void {
             if (parsed.decision === 'approved' && parsed.signature) {
               pending.status = 'approved';
               pending.guardianSignature = parsed.signature;
-              const combinedSignature = (pending.ownerSignature + parsed.signature.slice(2)) as `0x${string}`;
+              const combinedSignature = combineCosignedSignature(pending.ownerSignature, parsed.signature);
 
               return success({
                 requestId: args.request_id,

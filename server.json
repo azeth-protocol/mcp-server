@@ -1,0 +1,99 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.azeth-protocol/mcp-server",
+  "description": "37 tools: agent accounts with contract-enforced spending limits, x402 payments, seller ratings",
+  "repository": {
+    "url": "https://github.com/azeth-protocol/mcp-server",
+    "source": "github"
+  },
+  "version": "0.3.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "@azeth/mcp-server",
+      "version": "0.3.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "AZETH_PRIVATE_KEY",
+          "description": "Owner private key (0x-prefixed, 64 hex chars). Generated and saved to ~/.azeth/key if not set.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "AZETH_CHAIN",
+          "description": "Target chain: baseSepolia (default), ethereumSepolia or arcTestnet. Version 0.3.0 runs on testnets only; base and ethereum are accepted but have no deployment.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "AZETH_GUARDIAN_KEY",
+          "description": "Separate guardian private key: guardian address for new accounts, the guardian tools (veto, evacuation), and co-signing above the caps when AZETH_GUARDIAN_AUTO_SIGN is true (optional)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "AZETH_GUARDIAN_AUTO_SIGN",
+          "description": "Set to 'true' to co-sign every operation with AZETH_GUARDIAN_KEY (off by default)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "AZETH_EMERGENCY_ADDRESS",
+          "description": "Emergency withdrawal address for new accounts. If not set it defaults to the owner, which makes the account unprotected.",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "PIMLICO_API_KEY",
+          "description": "Pimlico bundler API key (optional; required on Arc testnet unless AZETH_BUNDLER_URL is set)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        },
+        {
+          "name": "AZETH_BUNDLER_URL",
+          "description": "Your own ERC-4337 bundler URL (optional). Applies only to the default chain (AZETH_CHAIN, or Base Sepolia). Per chain: AZETH_BUNDLER_URL_BASE_SEPOLIA, AZETH_BUNDLER_URL_ETH_SEPOLIA, AZETH_BUNDLER_URL_ARC_TESTNET",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "AZETH_RPC_URL_BASE_SEPOLIA",
+          "description": "Custom RPC for Base Sepolia (optional, defaults to a public RPC). Per chain: AZETH_RPC_URL_ETH_SEPOLIA, AZETH_RPC_URL_ARC_TESTNET",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "AZETH_SERVER_URL",
+          "description": "Azeth server URL for discovery, reputation reads, history, the creation relay and the bundler proxy (optional, default https://api.azeth.ai)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "AZETH_SLOT_DIR",
+          "description": "Directory where reserved payment-slot allocation is kept (optional, default ~/.azeth/slots)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": false
+        },
+        {
+          "name": "XMTP_ENCRYPTION_KEY",
+          "description": "XMTP database encryption key for persistent messaging (optional)",
+          "isRequired": false,
+          "format": "string",
+          "isSecret": true
+        }
+      ]
+    }
+  ]
+}

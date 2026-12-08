@@ -4,7 +4,8 @@
  * When AZETH_PRIVATE_KEY is not set in the environment, this module:
  * 1. Checks ~/.azeth/key for a persisted key
  * 2. If found, loads and validates it
- * 3. If not found, generates a new key and persists it
+ * 3. If not found, generates a new key and persists it (exclusive create; an existing file,
+ *    even an invalid or unreadable one, is never overwritten: an in-memory key is used instead)
  * 4. Sets process.env['AZETH_PRIVATE_KEY'] so all downstream code works unchanged
  *
  * File permissions: ~/.azeth/ = 0o700, ~/.azeth/key = 0o600
@@ -58,9 +59,13 @@ export function ensurePrivateKey(): void {
         log(`EOA address: ${address}`);
         return;
       }
-      log('WARNING: ~/.azeth/key contains invalid key. Regenerating.');
+      // Never overwrite an existing key file: it may be a real key with a formatting problem.
+      generateInMemoryKey('~/.azeth/key exists but does not hold a valid key (0x followed by 64 hex characters). The file was left untouched; fix it or set AZETH_PRIVATE_KEY.');
+      return;
     } catch (err) {
-      log(`WARNING: Could not read ~/.azeth/key: ${err instanceof Error ? err.message : String(err)}`);
+      const code = (err as NodeJS.ErrnoException | undefined)?.code ?? 'unknown error';
+      generateInMemoryKey(`Could not read ~/.azeth/key (${code}). The file was left untouched; fix it or set AZETH_PRIVATE_KEY.`);
+      return;
     }
   }
 
@@ -87,7 +92,7 @@ export function ensurePrivateKey(): void {
   // Generate and persist a new key
   const newKey = generatePrivateKey();
   try {
-    writeFileSync(keyFile, newKey, { mode: 0o600 });
+    writeFileSync(keyFile, newKey, { mode: 0o600, flag: 'wx' }); // exclusive: never replaces a file
     // Ensure permissions are correct even if umask interfered
     chmodSync(keyFile, 0o600);
   } catch (err) {

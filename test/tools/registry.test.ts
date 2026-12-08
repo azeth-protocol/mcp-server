@@ -242,76 +242,32 @@ describe('registry tools', () => {
       expect(parsed.data.services[1].name).toBe('SwapBot');
     });
 
-    it('returns reputation as the on-chain object for every entry, matching get_registry_entry (F-1/N3)', async () => {
-      const entries: RegistryEntry[] = [
-        { ...mockEntries[0]!, tokenId: 3n, reputation: 85 }, // server's lossy score — must NOT leak
-        { ...mockEntries[1]!, tokenId: 4n },
-      ];
-      mockedDiscoverWithFallback.mockResolvedValue({ entries, source: 'server' });
-      // getWeightedReputationAll(tid) → [weightedValue (WAD 1e18), totalWeight, opinionCount]
-      mockReadContract.mockImplementation(async ({ args }: { args: readonly bigint[] }) =>
-        args[0] === 3n ? [85_000000000000000000n, 1284529823641n, 1n] : [0n, 0n, 0n],
-      );
-
-      const tool = server.tools.get('azeth_discover_services')!;
-      const result = await tool.handler({ chain: 'baseSepolia' });
-
-      const { parsed } = parseResult(result);
-      expect(parsed.data.services).toHaveLength(2);
-      for (const svc of parsed.data.services) {
-        // F-1 invariant: always an object, never a bare number
-        expect(typeof svc.reputation).toBe('object');
-        expect(svc.reputation).not.toBeNull();
-        expect(typeof svc.reputation.weightedValue).toBe('string');
-        expect(svc.reputation).toHaveProperty('opinionCount');
-      }
-      // N3: WAD-scaled weightedValue + REAL counts (not the unscaled "85" with opinionCount "0")
-      const scored = parsed.data.services.find((s: { tokenId: string }) => s.tokenId === '3');
-      expect(scored.reputation.weightedValue).toBe('85000000000000000000');
-      expect(scored.reputation.weightedValueFormatted).toBe('85');
-      expect(scored.reputation.totalWeight).toBe('1284529823641');
-      expect(scored.reputation.opinionCount).toBe('1');
-    });
-
-    it('enriches reputation on-chain for ALL entries regardless of result-set size (>10) (N3)', async () => {
-      // 12 entries (>10): the old ≤10 gate skipped enrichment here and leaked the server's
-      // lossy 0-100 score (unscaled, counts=0). Every entry must now carry the on-chain object.
-      const many: RegistryEntry[] = Array.from({ length: 12 }, (_, i) => ({
-        ...mockEntries[0]!,
-        tokenId: BigInt(100 + i),
-        owner: ('0x' + (100 + i).toString(16).padStart(40, '0')) as `0x${string}`,
-        name: `svc-${i}`,
-        reputation: 50, // lossy server score — must NOT appear in the output
-      }));
-      mockedDiscoverWithFallback.mockResolvedValue({ entries: many, source: 'server' });
-      mockReadContract.mockResolvedValue([42_000000000000000000n, 999n, 3n]);
-
-      const tool = server.tools.get('azeth_discover_services')!;
-      const result = await tool.handler({ chain: 'baseSepolia', limit: 20 });
-
-      const { parsed } = parseResult(result);
-      expect(parsed.data.services).toHaveLength(12);
-      for (const svc of parsed.data.services) {
-        expect(svc.reputation.weightedValue).toBe('42000000000000000000'); // WAD, not "50"
-        expect(svc.reputation.opinionCount).toBe('3'); // real count, not "0"
-      }
-    });
-
-    it('falls back to zero reputation (honest) when the on-chain read fails, never the server score (N3)', async () => {
+    // Replaced 2026-12-05: the three N3 tests asserted on-chain enrichment through getWeightedReputationAll, which the
+    // ratings contract no longer has. Reputation now comes from the server's rule rep-v2.1: the reader's own-view score
+    // (never a global one), the complaints summary and the labelled public facts.
+    it('reports the reader\'s own-view score, complaints and public facts as served (rule rep-v2.1)', async () => {
+      const facts = { label: 'Unverified activity: may include the seller\'s own wallets. This is not a score.', payingCustomers: 2 };
+      const complaints = { label: 'Complaints', open: { count: 1, clusters: 1, weightUsd: 2 }, resolved: { count: 0 }, avoidForNewAgents: false, items: [] };
       mockedDiscoverWithFallback.mockResolvedValue({
-        entries: [{ ...mockEntries[0]!, tokenId: 7n, reputation: 88 }],
+        entries: [
+          { ...mockEntries[0]!, tokenId: 3n, reputation: 42.5, complaints, publicFacts: facts } as unknown as RegistryEntry,
+          { ...mockEntries[1]!, tokenId: 4n },
+        ],
         source: 'server',
       });
-      mockReadContract.mockRejectedValue(new Error('rpc down'));
+      const { parsed } = parseResult(await server.tools.get('azeth_discover_services')!.handler({ chain: 'baseSepolia', buyer: '0x00000000000000000000000000000000000000b1' }));
+      const [a, b] = parsed.data.services;
+      expect(a).toMatchObject({ ownViewScore: 42.5, complaints: { open: { count: 1 }, avoidForNewAgents: false }, publicFacts: facts });
+      expect(b).toMatchObject({ ownViewScore: null, complaints: null, publicFacts: null });
+      expect(parsed.data.reader).toBe('0x00000000000000000000000000000000000000b1');
+      expect(mockedDiscoverWithFallback.mock.calls[0]![1]).toMatchObject({ buyer: '0x00000000000000000000000000000000000000b1', sortByReputation: true });
+    });
 
-      const tool = server.tools.get('azeth_discover_services')!;
-      const result = await tool.handler({ chain: 'baseSepolia' });
-
-      const { parsed } = parseResult(result);
-      const svc = parsed.data.services[0];
-      expect(svc.reputation.weightedValue).toBe('0');
-      expect(svc.reputation.opinionCount).toBe('0');
-      expect(svc.reputation.weightedValueFormatted).not.toBe('88');
+    it('buyer "none" discovers without a reader (no score)', async () => {
+      mockedDiscoverWithFallback.mockResolvedValue({ entries: [{ ...mockEntries[0]!, tokenId: 3n }], source: 'server' });
+      const { parsed } = parseResult(await server.tools.get('azeth_discover_services')!.handler({ chain: 'baseSepolia', buyer: 'none' }));
+      expect(mockedDiscoverWithFallback.mock.calls[0]![1]).not.toHaveProperty('buyer');
+      expect(parsed.data.services[0].ownViewScore).toBeNull();
     });
 
     it('paginates by raw page size via nextOffset, not the deduped count (S-1)', async () => {

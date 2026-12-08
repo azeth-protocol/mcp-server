@@ -2,29 +2,11 @@ import { z } from 'zod';
 import { hexToString } from 'viem';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { discoverServicesWithFallback, getRegistryEntry } from '@azeth/sdk';
-import { AZETH_CONTRACTS, ERC8004_REGISTRY, RPC_ENV_KEYS, SUPPORTED_CHAINS, formatTokenAmount, isUsableEndpoint, CATALOG_MAX_ENTRIES, CATALOG_MAX_PATH_LENGTH } from '@azeth/common';
+import { AZETH_CONTRACTS, ERC8004_REGISTRY, RPC_ENV_KEYS, SUPPORTED_CHAINS, isUsableEndpoint, CATALOG_MAX_ENTRIES, CATALOG_MAX_PATH_LENGTH } from '@azeth/common';
 import type { CatalogEntry, CatalogMethod } from '@azeth/common';
-import { TrustRegistryModuleAbi, ReputationModuleAbi } from '@azeth/common/abis';
+import { TrustRegistryModuleAbi } from '@azeth/common/abis';
 import { createClient, resolveChain, resolveViemChain, validateAddress } from '../utils/client.js';
 import { success, error, handleError } from '../utils/response.js';
-
-/** Uniform reputation shape emitted by azeth_discover_services so consumers
- *  never have to handle a polymorphic `reputation` field (number | object). */
-interface ReputationSummary {
-  weightedValue: string;
-  weightedValueFormatted: string;
-  totalWeight: string;
-  totalWeightFormatted: string;
-  opinionCount: string;
-}
-
-const DEFAULT_REPUTATION: ReputationSummary = {
-  weightedValue: '0',
-  weightedValueFormatted: '0',
-  totalWeight: '0',
-  totalWeightFormatted: '0',
-  opinionCount: '0',
-};
 
 /** Minimal ABI for ERC-8004 tokenURI (read-only) */
 const ERC8004_TOKEN_URI_ABI = [
@@ -172,6 +154,17 @@ function parseRegistryDataURI(uri: string): {
   }
 }
 
+/** Reader-dependent reputation fields of a served discovery entry (rule rep-v2.1): the own-view score (null without
+ *  an own view), the complaints summary and the labelled public facts. Never a global score. */
+function readerFields(e: Record<string, unknown>): Record<string, unknown> {
+  const complaints = e['complaints'] as { open?: unknown; resolved?: unknown; avoidForNewAgents?: unknown; label?: unknown } | undefined;
+  return {
+    ownViewScore: typeof e['reputation'] === 'number' ? e['reputation'] : null,
+    complaints: complaints ? { label: complaints.label, open: complaints.open, resolved: complaints.resolved, avoidForNewAgents: complaints.avoidForNewAgents } : null,
+    publicFacts: e['publicFacts'] ?? null,
+  };
+}
+
 /** Register trust registry MCP tools: azeth_publish_service, azeth_discover_services, azeth_get_registry_entry, azeth_update_service */
 export function registerRegistryTools(server: McpServer): void {
   // ──────────────────────────────────────────────
@@ -188,13 +181,13 @@ export function registerRegistryTools(server: McpServer): void {
         'Returns: The trust registry token ID and creation transaction hash.',
         '',
         'Note: This is a state-changing on-chain operation. The token ID is your permanent identity in the trust registry.',
-        'Other participants can discover you by capability, entity type, and reputation score.',
+        'Other participants can discover you by capability and entity type; each reader ranks sellers by its own view (there is no global score).',
         'The account is determined by the AZETH_PRIVATE_KEY environment variable.',
         '',
         'Example: { "name": "MarketOracle", "description": "Real-time market data API", "entityType": "service", "capabilities": ["price-feed", "market-data"], "endpoint": "https://api.example.com" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         name: z.string().min(1).max(256).describe('Display name for this participant in the trust registry.'),
         description: z.string().min(1).max(2048).describe('Human-readable description of what this participant does.'),
         entityType: z.enum(['agent', 'service', 'infrastructure']).describe('Participant type: "agent" (AI agent), "service" (API/oracle), or "infrastructure" (bridge/relay).'),
@@ -290,23 +283,24 @@ export function registerRegistryTools(server: McpServer): void {
     'azeth_discover_services',
     {
       description: [
-        'Find services, agents, and infrastructure on the trust registry by capability, entity type, and reputation.',
+        'Find services, agents, and infrastructure on the trust registry by capability and entity type.',
         '',
         'Use this when: You need to find a participant that offers a specific capability (e.g., "swap", "price-feed"),',
-        'or you want to browse available services filtered by type and minimum reputation score.',
+        'or you want to browse available services filtered by type.',
         '',
         'Returns: Array of registry entries with token ID, owner, entity type, name, capabilities, endpoint, and status.',
         '',
         'Note: This queries the Azeth server API. Set AZETH_SERVER_URL env var if the server is not at the default location.',
-        'Results are ranked by reputation (highest first) by default; pass minReputation to also filter out providers below a threshold. Each result carries a usableEndpoint flag (false for blank/placeholder/ephemeral-tunnel endpoints). No private key is required for read-only discovery.',
+        'Ranking (rule rep-v2.1, docs/reputation.md): there is no global score. With a reader ("buyer", default: your first smart account when AZETH_PRIVATE_KEY is set) that has payment history, results are ranked by YOUR own-view score ("ownViewScore", [-100, 100]); otherwise they keep their order and sellers that new agents should avoid (open complaints from 3+ funding clusters) move to the end. Each result carries its complaints summary and labelled public facts (unverified activity, may include the seller\'s own wallets, not a score) when the server provides them, and a usableEndpoint flag. minReputation is a floor on your own-view score; without an own view it returns nothing (see "reason").',
         '',
-        'Example: { "capability": "price-feed" } or { "entityType": "service", "minReputation": 50, "limit": 5 }',
+        'Example: { "capability": "price-feed" } or { "entityType": "service", "minReputation": 20, "limit": 5 }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         capability: z.string().max(128).optional().describe('Filter by capability (e.g., "swap", "price-feed", "translation").'),
         entityType: z.enum(['agent', 'service', 'infrastructure']).optional().describe('Filter by participant type.'),
-        minReputation: z.coerce.number().min(0).max(100).optional().describe('Minimum reputation score (0-100). Higher means more trusted.'),
+        minReputation: z.coerce.number().min(-100).max(100).optional().describe('Floor on YOUR own-view score ([-100, 100]); needs a reader with payment history.'),
+        buyer: z.string().optional().describe('Reader whose payment history ranks the results (default: your first smart account if AZETH_PRIVATE_KEY is set). "none" = no reader.'),
         limit: z.coerce.number().int().min(1).max(100).optional().describe('Maximum number of results. Defaults to 10.'),
         offset: z.coerce.number().int().min(0).optional().describe('Number of results to skip for pagination. Defaults to 0.'),
       }),
@@ -322,9 +316,23 @@ export function registerRegistryTools(server: McpServer): void {
         const rpcUrl = process.env[RPC_ENV_KEYS[chainName]] ?? SUPPORTED_CHAINS[chainName].rpcDefault;
         const publicClient = createPublicClient({ chain, transport: http(rpcUrl) });
 
+        // The reader for the own-view ranking: explicit, else this MCP user's first smart account (best effort)
+        let buyer: `0x${string}` | undefined;
+        if (args.buyer && args.buyer !== 'none') {
+          if (!validateAddress(args.buyer)) return error('INVALID_INPUT', `Invalid buyer address: "${args.buyer}".`);
+          buyer = args.buyer as `0x${string}`;
+        } else if (!args.buyer && process.env['AZETH_PRIVATE_KEY']) {
+          let readerClient;
+          try {
+            readerClient = await createClient(args.chain);
+            buyer = await readerClient.resolveSmartAccount();
+          } catch { buyer = undefined; } finally { try { await readerClient?.destroy(); } catch { /* ignore */ } }
+        }
+
         const result = await discoverServicesWithFallback(
           serverUrl,
           {
+            ...(buyer ? { buyer } : {}),
             capability: args.capability,
             entityType: args.entityType as 'agent' | 'service' | 'infrastructure' | undefined,
             minReputation: args.minReputation,
@@ -366,51 +374,6 @@ export function registerRegistryTools(server: McpServer): void {
           );
         }
 
-        // ── Reputation enrichment (N3) ──
-        // Fetch on-chain weighted reputation for EVERY returned entry (reads are parallel,
-        // bounded by the page `limit`). This reuses the exact getWeightedReputationAll read
-        // and formatter that azeth_get_registry_entry uses, so the two endpoints always agree.
-        // The previous ≤10 gate left larger result sets falling back to the server's lossy
-        // 0-100 score (unscaled weightedValue, opinionCount/totalWeight hardcoded to 0), so the
-        // same agent's reputation flipped with the result-set size. Non-fatal per entry.
-        const reputationModuleAddr = AZETH_CONTRACTS[chainName].reputationModule;
-        const shouldEnrich = !!reputationModuleAddr
-          && reputationModuleAddr !== ('' as `0x${string}`);
-        const reputationMap = new Map<string, ReputationSummary>();
-
-        if (shouldEnrich) {
-          await Promise.all(
-            uniqueEntries.map(async (entry) => {
-              try {
-                const tid = BigInt(entry.tokenId);
-                if (tid === 0n) return;
-                const rep = await publicClient.readContract({
-                  address: reputationModuleAddr,
-                  abi: ReputationModuleAbi,
-                  functionName: 'getWeightedReputationAll',
-                  args: [tid],
-                }) as readonly [bigint, bigint, bigint];
-                const [weightedValue, totalWeight, opinionCount] = rep;
-                // Format weighted value using same heuristic as reputation.ts
-                const absValue = weightedValue < 0n ? -weightedValue : weightedValue;
-                const isHighPrecision = absValue > 10n ** 15n;
-                const weightedValueFormatted = isHighPrecision
-                  ? formatTokenAmount(weightedValue, 18, 4)
-                  : weightedValue.toString();
-                // Format totalWeight as USD with adaptive precision
-                const totalWeightFormatted = formatTokenAmount(totalWeight, 12, 2);
-                reputationMap.set(String(entry.tokenId), {
-                  weightedValue: weightedValue.toString(),
-                  weightedValueFormatted,
-                  totalWeight: totalWeight.toString(),
-                  totalWeightFormatted,
-                  opinionCount: opinionCount.toString(),
-                });
-              } catch { /* reputation not available for this entry */ }
-            }),
-          );
-        }
-
         const requestedLimit = args.limit ?? 10;
         const currentOffset = args.offset ?? 0;
         // hasMore reflects offset-based SERVER pagination: a full raw page (before
@@ -432,6 +395,7 @@ export function registerRegistryTools(server: McpServer): void {
           offset: currentOffset,
           limit: requestedLimit,
           ...(result.minReputationIgnored ? { warning: 'minReputation filter is not supported in on-chain fallback mode and was ignored.' } : {}),
+          reader: buyer ?? null,
           services: uniqueEntries.map((s) => ({
             tokenId: String(s.tokenId),
             owner: s.owner,
@@ -446,10 +410,8 @@ export function registerRegistryTools(server: McpServer): void {
             pricing: s.pricing,
             catalog: s.catalog ?? null,
             active: s.active,
-            // N3: always the on-chain object (or DEFAULT zeros if the read failed) — never
-            // the server's lossy 0-100 score, so reputation is consistent across endpoints
-            // and result-set sizes.
-            reputation: reputationMap.get(String(s.tokenId)) ?? DEFAULT_REPUTATION,
+            // Rule rep-v2.1 (served by the Azeth server): the reader's own-view score, never a global one
+            ...readerFields(s as unknown as Record<string, unknown>),
           })),
         });
       } catch (err) {
@@ -474,14 +436,14 @@ export function registerRegistryTools(server: McpServer): void {
         'If address is provided, it is resolved to a token ID via on-chain lookup.',
         '',
         'Returns: Full registry entry including name, description, entity type,',
-        'capabilities, endpoint, and weighted reputation score.',
+        'capabilities and endpoint, plus a pointer to azeth_get_reputation for the seller\'s standing (there is no global score).',
         '',
         'This is read-only and safe to call at any time.',
         '',
         'Example: { "address": "0x1234..." } or { "tokenId": "5" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         tokenId: z.string().regex(/^\d+$/).optional().describe('ERC-8004 token ID of the participant to look up.'),
         address: z.string().optional().describe('Smart account address of the participant. Resolved to tokenId on-chain.'),
       }),
@@ -598,36 +560,6 @@ export function registerRegistryTools(server: McpServer): void {
         const registryAddr = ERC8004_REGISTRY[chainName] as `0x${string}`;
         await overlayMetadataUpdates(publicClient as any, registryAddr, tokenId, entry as Record<string, unknown>);
 
-        // Optional reputation enrichment
-        let reputation: { weightedValue: string; weightedValueFormatted: string; totalWeight: string; totalWeightFormatted: string; opinionCount: string } = { weightedValue: '0', weightedValueFormatted: '0', totalWeight: '0', totalWeightFormatted: '0', opinionCount: '0' };
-        try {
-          const repModuleAddr = AZETH_CONTRACTS[chainName].reputationModule;
-          if (repModuleAddr) {
-            const rep = await publicClient.readContract({
-              address: repModuleAddr,
-              abi: ReputationModuleAbi,
-              functionName: 'getWeightedReputationAll',
-              args: [tokenId],
-            }) as readonly [bigint, bigint, bigint];
-            const [wv, tw, oc] = rep;
-            // Format weighted value using same heuristic as reputation.ts
-            const absValue = wv < 0n ? -wv : wv;
-            const isHighPrecision = absValue > 10n ** 15n;
-            const weightedValueFormatted = isHighPrecision
-              ? formatTokenAmount(wv, 18, 4)
-              : wv.toString();
-            // Format totalWeight as USD with adaptive precision
-            const totalWeightFormatted = formatTokenAmount(tw, 12, 2);
-            reputation = {
-              weightedValue: wv.toString(),
-              weightedValueFormatted,
-              totalWeight: tw.toString(),
-              totalWeightFormatted,
-              opinionCount: oc.toString(),
-            };
-          }
-        } catch { /* reputation not available — default zeros used */ }
-
         return success({
           tokenId: tokenId.toString(),
           address: entry.owner || resolvedAddress || null,
@@ -640,7 +572,8 @@ export function registerRegistryTools(server: McpServer): void {
           pricing: entry.pricing ?? null,
           catalog: entry.catalog ?? null,
           active: entry.active,
-          reputation,
+          // Complaints, public facts and your own view of this seller: azeth_get_reputation (rule rep-v2.1)
+          reputation: { tool: 'azeth_get_reputation', agentId: tokenId.toString() },
           source,
         });
       } catch (err) {
@@ -675,7 +608,7 @@ export function registerRegistryTools(server: McpServer): void {
         'Example: { "key": "endpoint", "value": "https://api.example.com/v2" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         key: z.enum(['endpoint', 'description', 'capabilities', 'name', 'entityType', 'pricing']).describe(
           'Metadata key to update.',
         ),
@@ -730,7 +663,7 @@ export function registerRegistryTools(server: McpServer): void {
         'Example: { "updates": [{"key": "endpoint", "value": "https://api.example.com/v2"}, {"key": "description", "value": "Updated service"}] }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         updates: z.preprocess(
           (val) => typeof val === 'string' ? JSON.parse(val) : val,
           z.array(z.object({

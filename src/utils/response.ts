@@ -1,4 +1,4 @@
-import { AzethError, formatTokenAmount } from '@azeth/common';
+import { AzethError, formatTokenAmount, getNativeSymbol, type SupportedChainName } from '@azeth/common';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { decodeErrorSelector } from './error-selectors.js';
 
@@ -110,20 +110,23 @@ export function handleError(err: unknown): CallToolResult {
 function getSuggestion(code: string, details?: Record<string, unknown>): string | undefined {
   switch (code) {
     case 'BUDGET_EXCEEDED':
-      return 'Reduce the transaction amount or increase your daily spending limit via the guardian.';
+      if (details?.reason === 'FEE_BUDGET_EXCEEDED') {
+        return 'The account\'s gas-fee budget is used up. Gas fees have their own budget: a budget per 24 hours, set at one tenth of the daily limit when the limits are set (in the native currency). Nothing was sent and no fee was paid. Retry later or use a paymaster.';
+      }
+      return 'Reduce the amount, wait for older spending to leave the rolling 24-hour window, or raise the spending limit via the guardian. Nothing was sent and no fee was paid.';
     case 'GUARDIAN_REJECTED': {
       const reason = details?.reason as string | undefined;
       switch (reason) {
         case 'EXCEEDS_TX_LIMIT':
           return `Single transaction exceeds per-tx USD limit${details?.maxTxAmountUSD ? ` (${String(details.maxTxAmountUSD)})` : ''}. Split into smaller amounts.`;
         case 'EXCEEDS_DAILY_LIMIT':
-          return `Would push daily spend past limit${details?.dailySpendLimitUSD ? ` (${String(details.dailySpendLimitUSD)})` : ''}${details?.dailySpentUSD ? `. Already spent: ${String(details.dailySpentUSD)}` : ''}. Wait until tomorrow or increase limit via guardian.`;
+          return `Would push spending in the rolling 24-hour window past the daily spend limit${details?.dailySpendLimitUSD ? ` (${String(details.dailySpendLimitUSD)})` : ''}${details?.dailySpentUSD ? `. Spent in the last 24 hours: ${String(details.dailySpentUSD)}` : ''}. The window is rolling: wait for older spending to leave it, or increase the limit via the guardian.`;
         case 'TARGET_NOT_WHITELISTED':
           return 'Target is not in the whitelist. Add via setTokenWhitelist or setProtocolWhitelist.';
         case 'ORACLE_STALE':
           return 'Chainlink price oracle is stale — this is common on testnet (Base Sepolia). Options: (1) use ETH transfers instead of USDC, (2) add a guardian co-signature, or (3) switch to Base mainnet where oracles update regularly.';
         default:
-          return 'Blocked by guardian guardrails. Check error details for the specific reason.';
+          return 'Blocked by guardian guardrails before sending (no fee paid). Check error details for the specific reason.';
       }
     }
     case 'INSUFFICIENT_BALANCE':
@@ -142,7 +145,7 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
         case 'agreement_cancel':
           return 'Only the payer (creator) can cancel an agreement.';
         case 'smart_account_x402':
-          return 'Smart account x402 payment failed. Common causes: (1) Chainlink oracle stale on testnet — try Base mainnet or ETH transfers, (2) USDC not in token whitelist — use azeth_whitelist_token, (3) insufficient smart account USDC — use azeth_deposit, (4) daily spend limit reached — check with azeth_get_guardrails.';
+          return 'Smart account x402 payment failed. Common causes: (1) price feed stale on testnet — payments fail until it updates, (2) USDC not allowed for the account — use azeth_whitelist_token, (3) insufficient smart account USDC — use azeth_deposit, (4) spending limit for the last 24 hours reached — check with azeth_get_guardrails.';
         default:
           return 'Ensure you have sufficient USDC balance for x402 payments.';
       }
@@ -159,26 +162,14 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
         const aaHints: Record<string, string> = {
           AA21: 'AA21 — account does not exist or is not deployed. Use azeth_create_account first.',
           AA23: 'AA23 — gas estimation failed (possible overflow or contract revert). Check transaction parameters.',
-          AA24: 'AA24 — signature validation failed. Check that the signer matches the account owner. Note: batch executions and guardrail changes always require a guardian co-signature (self-guardian accounts co-sign automatically; a distinct guardian needs AZETH_GUARDIAN_KEY + AZETH_GUARDIAN_AUTO_SIGN=true or XMTP approval).',
+          AA24: 'AA24 — refused in validation (no fee paid): either the signer is not the account owner, or the gas-fee budget for the last 24 hours is used up (check feeBudget with azeth_get_guardrails), or the operation window was malformed.',
+          AA22: 'AA22 — the operation\'s signed time window has passed or not started. Retry; the SDK signs a fresh 10-minute window.',
           AA25: 'AA25 — invalid nonce. The account nonce may be out of sync — retry the operation.',
           AA26: 'AA26 — verificationGasLimit too low. The operation requires more gas than estimated. Retry the operation.',
         };
         return aaHints[aaCode] ?? `ERC-4337 error ${aaCode}. Check bundler logs for details.`;
       }
       return 'On-chain contract execution failed. Check the error details for the specific revert reason.';
-    }
-    case 'PROOF_INVALID': {
-      const reason = details?.reason as string | undefined;
-      switch (reason) {
-        case 'ZERO_DELTA':
-          return "The pair's transferDeltaUSD is zero at the current anchor block — zero values cannot be proven (exclusion proofs unsupported). Make/receive payments on the L2, then retry once a newer anchor is posted.";
-        case 'ALREADY_PROVEN':
-          return 'This pair is already proven at the current anchor height. Re-prove only after the rollup posts a newer anchor.';
-        case 'ANCHOR_MISMATCH':
-          return 'L2 RPC data does not hash to the L1 anchor root. Use a canonical archive RPC and verify gameType.';
-        default:
-          return 'Regenerate the storage proof against the latest anchor state root posted to L1; verify the chainId is registered and active on TrustL2Reader.';
-      }
     }
     case 'ACCOUNT_NOT_FOUND':
       return 'No account with that name or address was found. Use azeth_accounts to list your accounts, or azeth_discover_services to find registered participants.';
@@ -191,7 +182,6 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
         }
         return 'XMTP messaging is unavailable. Verify XMTP_ENV and XMTP_ENCRYPTION_KEY are set correctly.';
       }
-      if (cause === 'archive') return 'The L2 RPC does not serve eth_getProof at the anchor block (~7 days old). Set AZETH_ARCHIVE_RPC_URL_BASE_SEPOLIA to a true archive endpoint (Alchemy/QuickNode).';
       if (cause === 'dns') return 'DNS resolution failed. Check your network connection and verify the hostname is correct.';
       if (cause === 'server') return 'Azeth server is unreachable. Check AZETH_SERVER_URL or retry later.';
       if (cause === 'bundler') return 'ERC-4337 bundler is unreachable. Check PIMLICO_API_KEY or AZETH_BUNDLER_URL settings.';
@@ -210,11 +200,16 @@ function getSuggestion(code: string, details?: Record<string, unknown>): string 
     case 'ACCOUNT_EXISTS':
       return 'An account already exists. Use azeth_accounts to list existing accounts.';
     case 'INSUFFICIENT_PAYMENT':
-      return 'You must pay the target at least $1 USD before rating. Payments via azeth_pay, azeth_smart_pay, azeth_transfer, and payment agreements all count. Use azeth_get_net_paid to check your payment history.';
+      return 'Pay the service first: a rating weighs what your account paid that seller in the 90 days before rating (minus refunds).';
     case 'RECIPIENT_UNREACHABLE':
       return 'The recipient is not reachable on the XMTP network. Use azeth_check_reachability to verify before sending.';
     case 'SERVER_UNAVAILABLE':
       return 'The Azeth server is unreachable. On-chain operations still work. Check AZETH_SERVER_URL or retry later.';
+    case 'OPERATION_REVERTED': {
+      const fee = details?.feePaidWei !== undefined ? ` Fee paid: ${String(details.feePaidWei)} wei (native).` : '';
+      const tx = typeof details?.txHash === 'string' ? ` Transaction: ${details.txHash}.` : '';
+      return `The operation was included on-chain and reverted: its gas fee was paid, nothing else happened.${fee}${tx} Do not retry unchanged — check limits with azeth_get_guardrails and balances with azeth_balance first.`;
+    }
     default:
       return undefined;
   }
@@ -250,8 +245,22 @@ export function formatUSD(amount: bigint): string {
   return fine === '0' ? '<$0.000001' : '$' + fine;
 }
 
+/** Re-exported from `@azeth/common` (the single shared USD-to-wad conversion) for existing importers. */
+export { usdToWad } from '@azeth/common';
+
+/** True when an operation was refused because it needs the guardian's co-signature: the SDK pre-flight (or the
+ *  chain, for an included op) reported `UserOpNeedsGuardian` (stale price, whitelist addition) or
+ *  `UserOpExceedsLimits` (above the standard tier; the guardian tier may allow it). An `AA24` from the bundler is
+ *  NOT such a case any more: since the validation/execution split it means a bad owner signature or an exhausted
+ *  gas-fee budget. */
+export function needsGuardianCosign(err: unknown): boolean {
+  if (!(err instanceof AzethError)) return false;
+  const reason = err.details?.['reason'];
+  return reason === 'UserOpNeedsGuardian' || reason === 'UserOpExceedsLimits';
+}
+
 /** Generate a guardian-related error response with actionable remediation guidance.
- *  Used when a UserOp fails with AA24 or pre-flight detects GUARDIAN_REQUIRED. */
+ *  Used when the pre-flight (or an included op) reports that the guardian co-signature is required. */
 export function guardianRequiredError(
   reason: string,
   details: {
@@ -339,4 +348,17 @@ function bigintReplacer(_key: string, value: unknown): unknown {
     return value.toString();
   }
   return value;
+}
+
+/** Label for the `token` field of a transfer or deposit result.
+ *
+ *  The SDK returns the sentinel `'ETH'` for a transfer of the chain's native currency on every chain. The
+ *  native currency is not ETH everywhere (Arc testnet: USDC, 18 decimals), so tool output shows the chain's
+ *  native symbol. An ERC-20 token address is returned unchanged.
+ *
+ *  @param token - `result.token` of `AzethKit.transfer()` / `AzethKit.deposit()`
+ *  @param chain - Chain the tool call ran on
+ */
+export function nativeTokenLabel(token: string, chain: SupportedChainName): string {
+  return token === 'ETH' ? getNativeSymbol(chain) : token;
 }

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { AzethError } from '@azeth/common';
-import { success, error, handleError } from '../../src/utils/response.js';
+import { success, error, handleError, usdToWad, needsGuardianCosign } from '../../src/utils/response.js';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -115,8 +115,10 @@ describe('handleError', () => {
     const parsed = JSON.parse((result.content[0] as { text: string }).text);
     expect(parsed.error.code).toBe('BUDGET_EXCEEDED');
     expect(parsed.error.message).toBe('Budget exceeded');
+    // Updated 2026-12-05: the limit is a rolling 24-hour window now (contracts F-5), and a refusal reported by
+    // the SDK happens before sending (no fee) — the suggestion says both.
     expect(parsed.error.suggestion).toBe(
-      'Reduce the transaction amount or increase your daily spending limit via the guardian.',
+      'Reduce the amount, wait for older spending to leave the rolling 24-hour window, or raise the spending limit via the guardian. Nothing was sent and no fee was paid.',
     );
   });
 
@@ -308,5 +310,77 @@ describe('handleError', () => {
     const parsed = JSON.parse((result.content[0] as { text: string }).text);
     expect(parsed.error.code).toBe('UNKNOWN_ERROR');
     expect(parsed.error.message).toBe('null');
+  });
+});
+
+describe('usdToWad', () => {
+  const WAD = 10n ** 18n;
+
+  it('converts whole dollars exactly', () => {
+    expect(usdToWad(1)).toBe(1n * WAD);
+    expect(usdToWad(100)).toBe(100n * WAD);
+    expect(usdToWad(1000)).toBe(1000n * WAD);
+  });
+
+  it('preserves fractions of a dollar instead of rounding to whole dollars', () => {
+    expect(usdToWad(0.05)).toBe(5n * 10n ** 16n);
+    expect(usdToWad(0.2)).toBe(2n * 10n ** 17n);
+    expect(usdToWad(0.5)).toBe(5n * 10n ** 17n);
+    expect(usdToWad(1.5)).toBe(15n * 10n ** 17n);
+  });
+
+  it('never returns zero for a positive amount it accepts', () => {
+    expect(usdToWad(0.000001)).toBe(10n ** 12n);
+    expect(usdToWad(0.4)).toBeGreaterThan(0n);
+  });
+
+  it('absorbs binary-float artifacts at micro-dollar precision', () => {
+    expect(usdToWad(0.1 + 0.2)).toBe(3n * 10n ** 17n);
+  });
+
+  it('rejects amounts that would round to zero', () => {
+    expect(() => usdToWad(0.0000001)).toThrow(AzethError);
+  });
+
+  it('rejects zero, negative, non-finite and oversized amounts', () => {
+    expect(() => usdToWad(0)).toThrow(AzethError);
+    expect(() => usdToWad(-1)).toThrow(AzethError);
+    expect(() => usdToWad(Number.NaN)).toThrow(AzethError);
+    expect(() => usdToWad(Number.POSITIVE_INFINITY)).toThrow(AzethError);
+    expect(() => usdToWad(1e15)).toThrow(AzethError);
+  });
+});
+
+describe('reworked contracts: refusals before sending vs. included-but-reverted', () => {
+  it('OPERATION_REVERTED says the fee was paid, with the fee and the transaction', () => {
+    const tx = '0x' + 'ab'.repeat(32);
+    const err = new AzethError('The operation was included on-chain but reverted', 'OPERATION_REVERTED', {
+      feePaid: true, feePaidWei: '12345', txHash: tx,
+    });
+    const parsed = JSON.parse((handleError(err).content[0] as { text: string }).text);
+    expect(parsed.error.code).toBe('OPERATION_REVERTED');
+    expect(parsed.error.suggestion).toContain('gas fee was paid');
+    expect(parsed.error.suggestion).toContain('12345 wei');
+    expect(parsed.error.suggestion).toContain(tx);
+  });
+
+  it('a fee-budget refusal explains the budget and that nothing was sent', () => {
+    const err = new AzethError('Gas fee budget exhausted', 'BUDGET_EXCEEDED', { reason: 'FEE_BUDGET_EXCEEDED', feePaid: false });
+    const parsed = JSON.parse((handleError(err).content[0] as { text: string }).text);
+    expect(parsed.error.suggestion).toContain('gas-fee budget');
+    expect(parsed.error.suggestion).toContain('no fee was paid');
+  });
+
+  it('needsGuardianCosign is true only for the decoded guardian reasons, not for AA24', () => {
+    expect(needsGuardianCosign(new AzethError('x', 'GUARDIAN_REJECTED', { reason: 'UserOpNeedsGuardian' }))).toBe(true);
+    expect(needsGuardianCosign(new AzethError('x', 'BUDGET_EXCEEDED', { reason: 'UserOpExceedsLimits' }))).toBe(true);
+    expect(needsGuardianCosign(new AzethError('AA24 signature error', 'CONTRACT_ERROR', { aaErrorCode: 'AA24' }))).toBe(false);
+    expect(needsGuardianCosign(new Error('AA24 signature error'))).toBe(false);
+  });
+
+  it('decodes the execution-phase refusal selectors', () => {
+    const parsed = JSON.parse((handleError(new Error('execution reverted: 0x1133393b')).content[0] as { text: string }).text);
+    expect(parsed.error.message).toContain('UserOpExceedsLimits');
+    expect(parsed.error.message).toContain('last 24 hours');
   });
 });

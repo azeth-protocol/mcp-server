@@ -2,21 +2,63 @@ import { z } from 'zod';
 import { isAddress, parseUnits } from 'viem';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
-import { AzethError, AZETH_CONTRACTS, TOKENS, formatTokenAmount } from '@azeth/common';
+import { AzethError, AZETH_CONTRACTS, TOKENS, formatTokenAmount, getNativeSymbol } from '@azeth/common';
 import type { AzethKit } from '@azeth/sdk';
-// F11: the SSRF guard is now a single audited implementation in @azeth/sdk (the SDK client
+// F11: the SSRF guard is now a single reviewed implementation in @azeth/sdk (the SDK client
 // methods inject it by default). Import it here for the pay/subscribe pre-flight, and re-export
 // createPinnedLookup so existing tests keep importing it from this module.
 import { secureFetch, createDefaultSsrfGuard, validateExternalUrl, type ValidatedUrl } from '@azeth/sdk';
 export { createPinnedLookup } from '@azeth/sdk';
 import { createClient, resolveChain, validateAddress } from '../utils/client.js';
 import { resolveAddress } from '../utils/resolve.js';
-import { success, error, handleError, guardianRequiredError, safeIso } from '../utils/response.js';
+import { success, error, handleError, guardianRequiredError, safeIso, needsGuardianCosign } from '../utils/response.js';
 
 /** Maximum response body size returned to the MCP caller (100 KB) */
 const MAX_RESPONSE_SIZE = 100_000;
 
-/** Single audited SSRF guard for untrusted outbound HTTP (x402 targets + registry-discovered
+/** Settlement fields for azeth_pay / azeth_smart_pay: the settlement tx hash whenever the SDK knows it
+ *  (smart-account UserOp, or the provider's PAYMENT-RESPONSE / X-Payment-Tx header), otherwise an
+ *  explicit `txHash: null` with the reason, never a silently missing field. */
+function settlementFields(r: { paymentMade: boolean; txHash?: `0x${string}`; settlementVerified: boolean; paymentMethod: string; sellerRejectedPayment?: boolean }) {
+  if (r.sellerRejectedPayment) {
+    return { txHash: r.txHash ?? null, settlementVerified: r.settlementVerified, delivered: false,
+      warning: 'Paid on-chain (see txHash) but the seller answered 402 again: it did not accept the payment proof and delivered nothing. Contact the seller with the txHash.' };
+  }
+  if (r.txHash) return { txHash: r.txHash, settlementVerified: r.settlementVerified };
+  return {
+    txHash: null,
+    settlementVerified: false,
+    txHashNote: r.paymentMade
+      ? 'Paid, but the service returned no settlement transaction hash (no PAYMENT-RESPONSE or X-Payment-Tx header). Find the transfer with azeth_history.'
+      : `No settlement in this call (paymentMethod "${r.paymentMethod}"): nothing was paid now.`,
+  };
+}
+
+/** Which payment path was used, in plain words, plus slot details for a reserved-slot payment. */
+function pathFields(r: { paymentMethod: string; slot?: { batchId: bigint; index: bigint; reused: boolean; reservationTxHash?: `0x${string}`; note?: string } }) {
+  const paymentPath = ({
+    'smart-account': 'module',          // PaymentAgreementModule.pay(token, payee, amount) from the smart account
+    'smart-account-slot': 'slot',       // reserved payment slot: standard EIP-3009 authorisation from the smart account
+    x402: 'eoa',                        // the owner EOA signed (only when no smart account exists)
+    agreement: 'agreement',
+    session: 'session',
+    none: 'none',
+  } as Record<string, string>)[r.paymentMethod] ?? r.paymentMethod;
+  return {
+    paymentPath,
+    ...(r.slot ? {
+      slot: {
+        batchId: r.slot.batchId.toString(),
+        index: r.slot.index.toString(),
+        reused: r.slot.reused,
+        ...(r.slot.reservationTxHash ? { reservationTxHash: r.slot.reservationTxHash } : {}),
+        ...(r.slot.note ? { note: r.slot.note } : {}),
+      },
+    } : {}),
+  };
+}
+
+/** Single reviewed SSRF guard for untrusted outbound HTTP (x402 targets + registry-discovered
  *  endpoints), shared with the SDK client methods. (F9/F11) */
 const secureGuard = createDefaultSsrfGuard();
 
@@ -104,7 +146,13 @@ export function registerPaymentTools(server: McpServer): void {
         'The tool automatically detects if you have an active payment agreement (subscription) with the service.',
         'If an agreement exists, access is granted without additional payment. Otherwise, a fresh USDC payment is signed.',
         '',
-        'Returns: Whether payment was made, the payment method used ("smart-account" for a fresh smart-account settlement, "agreement" for access granted by an active on-chain payment agreement, "session" for SIWx reuse of a prior payment session (older servers may also report agreement-granted access as "session"), "x402" for a direct EOA settlement, or "none"), the HTTP status, and the response body.',
+        'How a smart account pays: a seller using the Azeth provider toolkit (its 402 carries "azeth-pre-settled") is paid with a',
+        'UserOperation PaymentAgreementModule.pay(token, payee, amount); ANY other x402 "exact" seller asking for USDC is paid with a',
+        'reserved payment slot (a batch of single-use slots reserved by one UserOperation and counted against your 24-hour limit;',
+        'each payment is a standard EIP-3009 authorisation from the smart account that the seller\'s facilitator settles). A retry of',
+        'the same request re-sends the same signed payment (it can settle at most once). The owner key never pays when a smart account exists.',
+        '',
+        'Returns: Whether payment was made, "paymentPath" ("module", "slot", "eoa" when no smart account exists, "agreement", "session" or "none"), the payment method used ("smart-account" for a module payment, "smart-account-slot" for a reserved-slot payment, "agreement" for access granted by an active on-chain payment agreement, "session" for SIWx reuse of a prior payment session (older servers may also report agreement-granted access as "session"), "x402" for a direct EOA settlement, or "none"), "slot" { batchId, index, reused } for slot payments, the settlement "txHash" (null with a "txHashNote" when the service did not report one), the HTTP status, and the response body.',
         '',
         'Note: Requires USDC balance to pay (unless an agreement grants access). Set maxAmount to cap spending.',
         'Only HTTPS URLs to public endpoints are accepted. The payer account is determined by the AZETH_PRIVATE_KEY environment variable.',
@@ -112,7 +160,7 @@ export function registerPaymentTools(server: McpServer): void {
         'Example: { "url": "https://api.example.com/data" } or { "url": "https://api.example.com/data", "maxAmount": "1.00" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         url: z.string().url().max(2048).describe('The HTTPS URL of the x402-gated service to access. Must be a public endpoint.'),
         method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH']).optional().describe('HTTP method. Defaults to "GET".'),
         body: z.string().max(100_000).optional().describe('Request body for POST/PUT/PATCH requests (JSON string, max 100KB).'),
@@ -146,7 +194,7 @@ export function registerPaymentTools(server: McpServer): void {
           }
         }
 
-        // M-16 fix (Audit #8): Pass the validated URL (post-SSRF check) to fetch402
+        // M-16 fix (internal review #8): Pass the validated URL (post-SSRF check) to fetch402
         // instead of the original args.url. The validated.url has already been
         // checked for SSRF and has the same value, but using it ensures the URL
         // that was validated is the URL that is fetched.
@@ -206,11 +254,13 @@ export function registerPaymentTools(server: McpServer): void {
           // human-readable amount alongside the raw 6-decimal integer.
           ...(result.amount !== undefined ? { amountFormatted: `${formatTokenAmount(result.amount, 6)} USDC` } : {}),
           paymentMethod: result.paymentMethod,
+          ...pathFields(result),
+          ...settlementFields(result),
           statusCode: result.response.status,
           body: truncatedBody,
-        });
+        }, result.txHash ? { txHash: result.txHash } : undefined);
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Payment amount exceeds your standard spending limit.',
             { operation: 'payment' },
@@ -263,27 +313,25 @@ export function registerPaymentTools(server: McpServer): void {
         '- azeth_smart_pay: "I need price-feed data" → Azeth discovers the best service, pays it, returns the data.',
         '- azeth_pay: "I need data from https://specific-service.com/api" → You know which service, Azeth pays it.',
         '',
-        'Flow: Discovers services ranked by reputation → tries the best one → if it fails, tries the next.',
-        'Set autoFeedback: true to automatically submit a reputation opinion based on service quality after payment.',
-        'Note: autoFeedback defaults to false in MCP context (ephemeral client). Enable it if the MCP server has a bundler configured.',
+        'Flow: discovers services (ranked by YOUR own view when your account has payment history, rule rep-v2.1; otherwise sellers to avoid go last) → tries the first → if it fails, tries the next.',
+        'No rating is written automatically; rate a seller explicitly with azeth_rate.',
         '',
         'INTENT (recommended): pass `intent` (loose token(s)) or `params` (exact) to get exactly the asset/resource you want. Azeth matches your intent deterministically (no LLM, low latency): for a provider that exposes a CATALOG of many paid endpoints (e.g. price of BTC, ETH, XRP) it navigates to the right priced route; for a provider with a single fixed priced route it pays only when the asset you named appears in that route. SAFETY GUARANTEE: with an intent set, smart_pay NEVER spends on a non-matching asset — on a miss it returns `{ paid:false, resolved:false, options:[…] }` (the catalog menu + valid param values), so you refine and retry in one shot with no money spent on the wrong thing.',
         '',
-        'Returns: The response data, which service was used, attempts, payment details, and (for catalog navigation) a `resolved` receipt of the entry + bound params.',
+        'Returns: The response data, which service was used, attempts, payment details ("paymentPath": "module" | "slot" | "eoa" | ..., and "slot" details for reserved-slot payments; same paths as azeth_pay), and (for catalog navigation) a `resolved` receipt of the entry + bound params.',
         '',
         'Example: { "capability": "price-feed", "intent": "bitcoin" }  →  pays the BTC price route and returns the data.',
         'Example: { "capability": "price-feed", "params": { "coinId": "ethereum" } }   or   { "capability": "translation", "maxAmount": "0.50", "method": "POST", "body": "{\"text\": \"hello\"}" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         capability: z.string().min(1).max(256).describe('Service capability to discover (e.g., "price-feed", "market-data", "translation", "compute").'),
         intent: z.union([z.string().max(256), z.array(z.string().max(256)).max(16)]).optional().describe('What you want, as loose token(s) (e.g. "bitcoin", or ["bitcoin","fresh"]). When the chosen provider serves a catalog of paid endpoints, these are matched deterministically against the catalog\'s param values to pick the concrete route. On a miss, the response returns the catalog "options" so you can retry with an exact value.'),
         params: z.record(z.string(), z.string().max(512)).optional().describe('Precise catalog params (e.g. { "coinId": "bitcoin" }) — overrides intent. Use when you already know the provider\'s param names (e.g. from a prior "options" response).'),
         method: z.enum(['GET', 'POST', 'PUT', 'DELETE', 'PATCH']).optional().describe('HTTP method. Defaults to "GET".'),
         body: z.string().max(100_000).optional().describe('Request body for POST/PUT/PATCH requests (JSON string, max 100KB).'),
         maxAmount: z.string().max(32).optional().describe('Maximum USDC amount willing to pay per service (e.g., "1.00"). Rejects if service costs more.'),
-        minReputation: z.coerce.number().min(0).max(100).optional().describe('Minimum reputation score (0-100) to consider. Services below this are excluded.'),
-        autoFeedback: z.boolean().optional().describe('Automatically submit a reputation opinion after payment based on service quality. Defaults to false.'),
+        minReputation: z.coerce.number().min(-100).max(100).optional().describe('Floor on YOUR own-view score ([-100, 100], rule rep-v2.1). Needs payment history; without an own view no service meets a floor.'),
         smartAccount: z.string().optional().describe('Smart account to pay from. Use "#1", "#2", etc. (index from azeth_accounts) or a full address. Defaults to your first smart account.'),
       }),
     },
@@ -307,16 +355,12 @@ export function registerPaymentTools(server: McpServer): void {
           }
         }
 
-        // Disable autoFeedback in MCP context: the client is ephemeral (destroyed
-        // after this call) and may not have a bundler URL for UserOp submission.
-        // Feedback should be submitted by long-lived AzethKit instances instead.
         const intent = Array.isArray(args.intent) ? args.intent : args.intent ? [args.intent] : undefined;
         const result = await client.smartFetch402(args.capability, {
           method: args.method,
           body: args.body,
           maxAmount,
           minReputation: args.minReputation,
-          autoFeedback: args.autoFeedback ?? false,
           // SSRF guard for discovered (third-party-published) endpoints — validates + pins
           // every connection hop, the same protection azeth_pay applies to user URLs.
           // Throwing makes smartFetch402 skip that service and try the next one. (F9)
@@ -368,6 +412,8 @@ export function registerPaymentTools(server: McpServer): void {
           // A1: human-readable USDC amount alongside the raw integer.
           ...(result.amount !== undefined ? { amountFormatted: `${formatTokenAmount(result.amount, 6)} USDC` } : {}),
           paymentMethod: result.paymentMethod,
+          ...pathFields(result),
+          ...settlementFields(result),
           statusCode: result.response.status,
           body: truncatedBody,
           service: {
@@ -377,12 +423,11 @@ export function registerPaymentTools(server: McpServer): void {
             reputation: result.service.reputation,
           },
           attemptsCount: result.attemptsCount,
-          autoFeedback: args.autoFeedback ?? false,
           // Catalog-navigation receipt: which entry + bound params were paid for. (F6)
           ...(result.resolved ? { resolved: result.resolved } : {}),
-        });
+        }, result.txHash ? { txHash: result.txHash } : undefined);
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Payment amount exceeds your standard spending limit.',
             { operation: 'smart_payment' },
@@ -455,7 +500,7 @@ export function registerPaymentTools(server: McpServer): void {
         'Example with caps: { "payee": "Alice", "token": "0x036CbD53842c5426634e7929541eC2318f3dCF7e", "amount": "0.50", "intervalSeconds": 3600, "maxExecutions": 3, "totalCap": "1.50" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         payee: z.string().describe('Recipient: Ethereum address, participant name, "me", or "#N" (account index).'),
         token: z.string().regex(/^0x[0-9a-fA-F]{40}$/, 'Must be a valid Ethereum address (0x + 40 hex chars)').describe('Payment token address. Use an ERC-20 contract address (e.g., USDC) or 0x0000000000000000000000000000000000000000 for native ETH.'),
         amount: z.string().describe('Payment amount per interval in human-readable units (e.g., "10.00" for 10 USDC).'),
@@ -592,7 +637,7 @@ export function registerPaymentTools(server: McpServer): void {
         const tokenLower = args.token.toLowerCase();
         let tokenSymbol = 'TOKEN';
         if (isNativeETH) {
-          tokenSymbol = 'ETH';
+          tokenSymbol = getNativeSymbol(chain);
         } else if (tokenLower === tokens.USDC.toLowerCase()) {
           tokenSymbol = 'USDC';
         } else if (tokenLower === tokens.WETH.toLowerCase()) {
@@ -645,7 +690,7 @@ export function registerPaymentTools(server: McpServer): void {
           { txHash: result.txHash },
         );
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Agreement creation exceeds your standard spending limit.',
             { operation: 'create_agreement' },
@@ -678,7 +723,7 @@ export function registerPaymentTools(server: McpServer): void {
         'No need to pass an agreementId — the server recognizes your wallet via SIWx authentication.',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         url: z.string().url().max(2048).describe('The HTTPS URL of the x402-gated service to subscribe to.'),
         intervalSeconds: z.coerce.number().int().optional().describe('Override the suggested interval (seconds, minimum 60). Defaults to the service suggestion.'),
         maxExecutions: z.coerce.number().int().optional().describe('Maximum number of payments (count cap). 0 or omit for no count limit — an amount cap (totalCap) applies instead.'),
@@ -758,7 +803,7 @@ export function registerPaymentTools(server: McpServer): void {
         if (!terms?.payee || !terms?.token) {
           return error('INVALID_INPUT', 'Service agreement terms are incomplete (missing payee or token).');
         }
-        // Audit #13 H-4 fix: Validate payee and token are valid Ethereum addresses
+        // Internal review #13 H-4 fix: Validate payee and token are valid Ethereum addresses
         if (!isAddress(terms.payee)) {
           return error('INVALID_INPUT', 'Invalid payee address from service.');
         }
@@ -821,7 +866,7 @@ export function registerPaymentTools(server: McpServer): void {
           { txHash: result.txHash },
         );
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Subscription creation exceeds your standard spending limit.',
             { operation: 'subscribe_service' },

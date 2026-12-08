@@ -2,11 +2,11 @@ import { z } from 'zod';
 import { formatUnits, decodeEventLog } from 'viem';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AzethKit } from '@azeth/sdk';
-import { TOKENS, type SupportedChainName } from '@azeth/common';
+import { TOKENS, getNativeSymbol, type SupportedChainName } from '@azeth/common';
 import { PaymentAgreementModuleAbi } from '@azeth/common/abis';
 import { createClient, resolveChain } from '../utils/client.js';
 import { resolveAddress, resolveSmartAccount } from '../utils/resolve.js';
-import { success, error, handleError, formatUSD, guardianRequiredError, safeIso } from '../utils/response.js';
+import { success, error, handleError, formatUSD, guardianRequiredError, safeIso, needsGuardianCosign } from '../utils/response.js';
 
 // ──────────────────────────────────────────────
 // Shared formatting utilities
@@ -16,7 +16,7 @@ const ZERO_ADDRESS = '0x0000000000000000000000000000000000000000';
 
 /** Resolve a token address to a human-readable symbol */
 function resolveTokenSymbol(tokenAddress: string, chain: SupportedChainName): string {
-  if (tokenAddress === ZERO_ADDRESS) return 'ETH';
+  if (tokenAddress === ZERO_ADDRESS) return getNativeSymbol(chain);
   const tokens = TOKENS[chain];
   const lower = tokenAddress.toLowerCase();
   if (lower === tokens.USDC.toLowerCase()) return 'USDC';
@@ -192,7 +192,7 @@ export function registerAgreementTools(server: McpServer): void {
         'If the agreement soft-fails (insufficient balance, guardian limit), it returns the failure reason without reverting.',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         account: z.string().describe('The payer smart account whose agreement to execute: Ethereum address, participant name, "me", or "#N".'),
         agreementId: z.coerce.number().int().min(0).describe('The agreement ID to execute (from azeth_create_payment_agreement or azeth_list_agreements).'),
       }),
@@ -266,7 +266,10 @@ export function registerAgreementTools(server: McpServer): void {
             return error('GUARDIAN_REJECTED', `Agreement #${args.agreementId} cannot execute: payment exceeds per-transaction limit.`, 'Increase the guardian per-tx limit or reduce the agreement amount.');
           }
           if (reason.includes('daily spend') || reason.includes('daily limit')) {
-            return error('GUARDIAN_REJECTED', `Agreement #${args.agreementId} cannot execute: daily spend limit exceeded.`, 'Wait until tomorrow or increase the daily limit via guardian.');
+            return error('GUARDIAN_REJECTED', `Agreement #${args.agreementId} cannot execute: the spending limit for the last 24 hours would be exceeded.`, 'The window is rolling: retry when older spending has left it, or increase the daily limit via guardian.');
+          }
+          if (reason.includes('price stale')) {
+            return error('GUARDIAN_REJECTED', `Agreement #${args.agreementId} cannot execute: the token's price feed is stale.`, 'Agreement payments fail while the price feed is stale; retry once it updates.');
           }
           if (reason.includes('insufficient balance') || reason.includes('balance')) {
             return error('INSUFFICIENT_BALANCE', `Agreement #${args.agreementId} cannot execute: insufficient balance.`, 'Fund the payer account before retrying.');
@@ -441,7 +444,7 @@ export function registerAgreementTools(server: McpServer): void {
           { txHash },
         );
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Agreement execution exceeds your standard spending limit.',
             { operation: 'execute_agreement' },
@@ -469,7 +472,7 @@ export function registerAgreementTools(server: McpServer): void {
         'Returns: Transaction hash and final agreement state (total paid, execution count).',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         agreementId: z.coerce.number().int().min(0).describe('The agreement ID to cancel.'),
         smartAccount: z.string().optional().describe('YOUR smart account that owns the agreement: address or "#N". Only your own accounts can be cancelled. Defaults to first smart account.'),
       }),
@@ -559,7 +562,7 @@ export function registerAgreementTools(server: McpServer): void {
           { txHash },
         );
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Agreement cancellation requires guardian co-signature.',
             { operation: 'cancel_agreement' },
@@ -590,7 +593,7 @@ export function registerAgreementTools(server: McpServer): void {
         'but account resolution may need your key if using "me" or "#N".',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         account: z.string().describe('The payer smart account: Ethereum address, participant name, "me", or "#N".'),
         agreementId: z.coerce.number().int().min(0).describe('The agreement ID to query.'),
       }),
@@ -742,7 +745,7 @@ export function registerAgreementTools(server: McpServer): void {
         'For accounts with many agreements, this may take a few seconds.',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         account: z.string().optional().describe('Smart account to query: address, name, "me", or "#N". Defaults to "me".'),
         status: z.enum(['all', 'active', 'completed', 'cancelled', 'due']).optional().default('all')
           .describe('Filter by status. "due" shows only agreements ready for execution right now.'),
@@ -882,7 +885,7 @@ export function registerAgreementTools(server: McpServer): void {
         'consider filtering by specific accounts rather than scanning all.',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         accounts: z.array(z.string()).min(1).max(20).optional()
           .describe('Accounts to scan: addresses, names, "me", or "#N". Defaults to ["me"].'),
       }),

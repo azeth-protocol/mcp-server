@@ -25,7 +25,6 @@ export interface DecodedError {
 const SELECTOR_MAP: Record<string, ErrorInfo | undefined> = {
   // AzethAccount
   '0xacfdb444': { name: 'ExecutionFailed', description: 'Smart account execution failed.' },
-  '0x5fc483c5': { name: 'OnlyOwner', description: 'Only the account owner can perform this action.' },
   '0xbd07c551': { name: 'OnlyEntryPoint', description: 'Only the EntryPoint contract can call this function.' },
   '0x7fb6be02': { name: 'OnlyExecutor', description: 'Only an installed executor module can call this function.' },
   '0xea8e4eb5': { name: 'NotAuthorized', description: 'The caller is not authorized for this operation.' },
@@ -35,33 +34,50 @@ const SELECTOR_MAP: Record<string, ErrorInfo | undefined> = {
   '0xd393448a': { name: 'MismatchModuleTypeId', description: 'Module type ID does not match the expected type.' },
   '0x172c3c6a': { name: 'ModuleAlreadyInstalled', description: 'This module is already installed on the account.' },
   '0xbe601672': { name: 'ModuleNotInstalled', description: 'This module is not installed on the account.' },
+  '0xb96fcfe4': { name: 'UnsupportedCallType', description: 'The account executes one call per operation; batches are not supported.' },
 
-  // GuardianModule
-  '0xaf9aa1e0': { name: 'NotSmartAccount', description: 'The caller is not a recognized Azeth smart account.' },
+  // GuardianModule — execution-phase checks of an operation (enforceUserOp). An operation refused here on-chain
+  // is INCLUDED, REVERTS and PAYS ITS GAS FEE; the SDK pre-flights to refuse it before sending.
+  '0x1eb19ac1': { name: 'UserOpRefused', description: 'The account refuses this operation (target, function or call shape not allowed).' },
+  '0x1133393b': { name: 'UserOpExceedsLimits', description: 'The operation exceeds the per-transaction limit or the spending limit for the last 24 hours.', suggestion: 'Check your limits with azeth_get_guardrails. Split the amount, wait for older spending to leave the 24-hour window, or add a guardian co-signature.' },
+  '0xbdd6817f': { name: 'UserOpNeedsGuardian', description: 'This operation needs the guardian co-signature (stale price feed or a whitelist addition).' },
+  '0xbc2e9b1d': { name: 'ExecutorSpendExceedsMaxTx', description: 'Payment amount exceeds the per-transaction limit.', suggestion: 'Check your limits with azeth_get_guardrails. Split into smaller payments.' },
+  '0xbe217314': { name: 'ExecutorSpendPriceStale', description: 'The price feed for this token is stale; payments fail until it updates.', suggestion: 'Retry once the price feed has updated (common on testnets).' },
+  '0x138be236': { name: 'ExecutorSpendTokenNotAllowed', description: 'This token is not allowed for this account (not globally whitelisted, not on the account whitelist).', suggestion: 'Use azeth_whitelist_token to add the token to your account whitelist before retrying.' },
+  '0x4a759b24': { name: 'SpendBucketOverflow', description: 'The amount is too large to record.' },
+  '0xdc403b65': { name: 'InvalidPaymentSlots', description: 'Invalid payment-slot parameters.' },
+  '0xf3e2d468': { name: 'UnknownPaymentBatch', description: 'Unknown payment-slot batch.' },
+  '0xf5a3f067': { name: 'PaymentSlotTokenNotAllowed', description: 'This token is not allowed for payment slots on this account.' },
+  '0x8ada3197': { name: 'PaymentSlotsExceedLimits', description: 'The payment slots exceed the per-transaction limit or the remaining room in the last 24 hours.' },
+  '0xe1d3d605': { name: 'PaymentSlotPriceStale', description: 'The price feed for this token is stale; payment slots cannot be reserved until it updates.' },
+  '0x0487aa51': { name: 'PaymentSlotDomainMismatch', description: 'The token EIP-712 domain does not match the payment requirement (name/version).' },
+  '0xf52a40e4': { name: 'PaymentSlotsNotExpired', description: 'Payment slots can be released only after the batch expired.' },
+  '0xcd45ee04': { name: 'PaymentSlotsAlreadyReleased', description: 'The unused slots of this batch were already released.' },
+  '0x5fe7a3b0': { name: 'PaymentSlotStateUnavailable', description: 'The token did not report a slot state; nothing was released.' },
+  '0x9bf613c1': { name: 'PaymentBatchFromEarlierInstall', description: 'This batch belongs to an earlier module installation and cannot be released.' },
+  '0xe3ffe434': { name: 'GuardrailChangeExpired', description: 'The pending guardrail change expired.' },
+  '0x4a1a5610': { name: 'EmergencyExpired', description: 'The emergency withdrawal window expired.' },
   '0xef6d0f02': { name: 'NotGuardian', description: 'Only the guardian can perform this operation.' },
   '0x5684d698': { name: 'InvalidGuardrails', description: 'The guardrail parameters are invalid.' },
   '0xa3fef2f8': { name: 'NoPendingChange', description: 'No guardrail change is pending.' },
   '0x621e25c3': { name: 'TimelockNotExpired', description: 'The timelock period has not elapsed yet.' },
-  '0x0bbfcdcc': { name: 'NotTightening', description: 'Only tightening (reducing limits) can bypass the timelock.' },
   '0x6320ab2b': { name: 'NoPendingEmergency', description: 'No emergency withdrawal is pending.' },
   '0x4806710a': { name: 'ChangeAlreadyPending', description: 'A guardrail change is already pending.' },
-  '0x24831e77': { name: 'ExecutorSpendExceedsLimit', description: 'Payment amount exceeds the guardian daily spend limit.', suggestion: 'Check your limits with azeth_get_guardrails. Wait until tomorrow or increase the daily limit via the guardian.' },
+  '0x24831e77': { name: 'ExecutorSpendExceedsLimit', description: 'Payment amount exceeds the spending limit for the last 24 hours.', suggestion: 'Check your limits with azeth_get_guardrails. Wait for older spending to leave the 24-hour window or increase the daily limit via the guardian.' },
 
   // PaymentAgreementModule
   '0x95a68634': { name: 'SelfAgreement', description: 'Cannot create a payment agreement with yourself.' },
-  '0xf84835a0': { name: 'TokenNotWhitelisted', description: 'The token is not in the guardian whitelist.', suggestion: 'Use azeth_whitelist_token to add the token to your guardian whitelist before retrying.' },
   '0xb5c6c3ab': { name: 'AgreementNotExists', description: 'The specified agreement does not exist.' },
   '0xfe1da89a': { name: 'InvalidAgreement', description: 'The agreement is invalid (already cancelled or completed).' },
-  '0x9563bcf0': { name: 'GuardianLimitExceeded', description: 'The payment exceeds guardian spending limits.', suggestion: 'Check your limits with azeth_get_guardrails. Split into smaller amounts or increase limits via the guardian.' },
   '0x90b8ec18': { name: 'TransferFailed', description: 'The token transfer failed.' },
 
-  // ReputationModule
-  '0xae525b83': { name: 'InsufficientPaymentUSD', description: 'You must pay at least $1 USD to the target before rating.', suggestion: 'Payments via azeth_pay, azeth_smart_pay, azeth_transfer, and payment agreements all count toward the $1 minimum. Use azeth_get_net_paid to check your payment history.' },
-  '0xcb02f599': { name: 'SelfRatingNotAllowed', description: 'You cannot rate yourself.' },
-  '0x645c0b06': { name: 'SiblingRatingNotAllowed', description: 'You cannot rate accounts owned by the same EOA.' },
-  '0x565c8a5a': { name: 'InvalidValueDecimals', description: 'Value decimals must be between 0 and 18.' },
-  '0xe6394a77': { name: 'InvalidAgentId', description: 'The agent ID is not registered in the trust registry.' },
-  '0x15bebd27': { name: 'NotAzethAccount', description: 'The caller is not an Azeth smart account deployed by the factory.' },
+  // ReputationModule (ratings)
+  '0x4eb4f9fb': { name: 'ValueOutOfRange', description: 'A rating must lie in [-100, 100] (after applying its decimals).' },
+  '0x565c8a5a': { name: 'InvalidValueDecimals', description: 'Rating decimals must be at most 18.' },
+  '0xaf731889': { name: 'NoActiveRating', description: 'This account has no live rating of that agent to withdraw.' },
+  '0x0885398c': { name: 'InstallOnlyThroughFactory', description: 'The ratings module is installed only by the factory.' },
+  '0x716b95e0': { name: 'UninstallNotSupported', description: 'The ratings module cannot be uninstalled.' },
+  '0x35be3ac8': { name: 'InvalidConfig', description: 'The ratings module is not configured.' },
 
   // TrustRegistryModule
   '0x3a81d6fc': { name: 'AlreadyRegistered', description: 'This account is already registered in the trust registry.' },
@@ -69,7 +85,6 @@ const SELECTOR_MAP: Record<string, ErrorInfo | undefined> = {
   '0x3ba01911': { name: 'InvalidURI', description: 'The metadata URI is invalid.' },
 
   // Factory
-  '0x30116425': { name: 'DeploymentFailed', description: 'Smart account deployment failed.' },
   '0x367e9639': { name: 'AccountAlreadyDeployed', description: 'A smart account is already deployed at this address.' },
   '0x99d0d56b': { name: 'MaxAccountsPerOwnerReached', description: 'Maximum accounts per owner has been reached.' },
 
@@ -77,17 +92,6 @@ const SELECTOR_MAP: Record<string, ErrorInfo | undefined> = {
   '0x1f8f95a0': { name: 'InvalidOraclePrice', description: 'The oracle returned an invalid price.' },
   '0xbf16aab6': { name: 'UnsupportedToken', description: 'The oracle does not support this token.' },
   '0xf4d678b8': { name: 'InsufficientBalance', description: 'The smart account has insufficient token balance for this operation.', suggestion: 'Use azeth_deposit to fund your smart account, or use the smartAccount parameter to select a different account. Run azeth_accounts to see all your accounts and their balances.' },
-
-  // TrustL2Reader
-  // ('0xe6c4247b' InvalidAddress() is shared with the Common block below — single entry there.)
-  '0xf25ca59c': { name: 'ChainNotRegistered', description: 'This L2 chain is not registered on TrustL2Reader.', suggestion: 'Only registered L2 chains (e.g. Base Sepolia 84532) can be proven. Registration is owner-only.' },
-  '0x77267b7d': { name: 'ChainNotActive', description: 'This L2 chain is registered but currently inactive on TrustL2Reader.' },
-  '0xfcd46323': { name: 'ChainAlreadyRegistered', description: 'This L2 chain is already registered on TrustL2Reader.' },
-  '0x285c2eea': { name: 'InvalidPairOrdering', description: 'Proof pair must be canonically ordered (account0 < account1).' },
-  '0x09bde339': { name: 'InvalidProof', description: 'The storage proof failed verification against the L1 anchor state root.', suggestion: 'Regenerate the proof against the CURRENT anchor: the anchor may have rotated since the proof was built, or the L2 RPC returned non-canonical data.' },
-  '0x0b78bd4c': { name: 'UnsupportedRollupType', description: 'TrustL2Reader does not support this rollup type.' },
-  '0x464db2f8': { name: 'InvalidBlockHeader', description: 'The RLP block header in the state root proof is invalid.' },
-  '0x0aaac1a5': { name: 'ProofOutdated', description: 'A proof at this or a newer L2 block already exists for this pair.', suggestion: 'The pair is already proven at the current anchor height. Re-prove after the rollup posts a newer anchor.' },
 
   // Common (shared across multiple contracts)
   '0x0dc149f0': { name: 'AlreadyInitialized', description: 'This module is already initialized for the account.' },

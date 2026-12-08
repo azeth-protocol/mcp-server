@@ -89,3 +89,48 @@ describe('guardian tools', () => {
     expect(parsed.data.tokenWhitelist).toEqual({ ETH: true, USDC: true, WETH: true });
   });
 });
+
+describe('azeth_get_guardrails — rolling window and fee budget (reworked contracts)', () => {
+  const server = createMockMcpServer();
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    registerGuardianTools(server);
+  });
+
+  it('labels the spend as the rolling 24-hour window and shows the native gas-fee budget', async () => {
+    const client = {
+      ...makeGuardianClient(),
+      getFeeBudget: vi.fn().mockResolvedValue({ budgetWei: 10n ** 17n, usedWei: 3n * 10n ** 16n, remainingWei: 7n * 10n ** 16n }),
+    };
+    mockedCreateClient.mockResolvedValue(client as never);
+
+    const { parsed, isError } = parseResult(await server.tools.get('azeth_get_guardrails')!.handler({ chain: 'baseSepolia' }));
+
+    expect(isError).toBeUndefined();
+    expect(parsed.data.spendingLimits.window).toBe('rolling: spending in the last 24 hours');
+    expect(parsed.data.feeBudget).toEqual({ budget: '0.1 ETH', usedLast24h: '0.03 ETH', remaining: '0.07 ETH' });
+  });
+
+  it('says plainly when the fee budget is 0 and names refreshFeeBudget', async () => {
+    const client = { ...makeGuardianClient(), getFeeBudget: vi.fn().mockResolvedValue({ budgetWei: 0n, usedWei: 0n, remainingWei: 0n }) };
+    mockedCreateClient.mockResolvedValue(client as never);
+
+    const { parsed, isError } = parseResult(await server.tools.get('azeth_get_guardrails')!.handler({ chain: 'baseSepolia' }));
+
+    expect(isError).toBeUndefined();
+    expect(parsed.data.feeBudget.budget).toBe('0 ETH');
+    expect(parsed.data.feeBudget.warning).toMatch(/^fee budget is 0: no operation that pays its own fee will validate; it can be set once the native price is fresh/);
+    expect(parsed.data.feeBudget.warning).toContain('refreshFeeBudget(account)');
+  });
+
+  it('still answers when the fee budget cannot be read (feeBudget: null)', async () => {
+    const client = { ...makeGuardianClient(), getFeeBudget: vi.fn().mockRejectedValue(new Error('old module')) };
+    mockedCreateClient.mockResolvedValue(client as never);
+
+    const { parsed, isError } = parseResult(await server.tools.get('azeth_get_guardrails')!.handler({ chain: 'baseSepolia' }));
+
+    expect(isError).toBeUndefined();
+    expect(parsed.data.feeBudget).toBeNull();
+  });
+});

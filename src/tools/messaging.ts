@@ -28,7 +28,7 @@ export function registerMessagingTools(server: McpServer): void {
         'Example: { "to": "Alice", "content": "Hello, I would like to use your price-feed service." }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         to: z.string().describe('Recipient: Ethereum address, participant name, "me", or "#N" (account index).'),
         content: z.string().min(1).max(10_000).describe('Message text content (1-10,000 characters).'),
         contentType: z.string().max(100).optional().describe('Content type hint. Defaults to "text/plain".'),
@@ -94,7 +94,7 @@ export function registerMessagingTools(server: McpServer): void {
         'Example: { "address": "Alice" } or { "address": "0x1234567890abcdef1234567890abcdef12345678" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         address: z.string().describe('Address to check: Ethereum address, participant name, "me", or "#N".'),
       }),
     },
@@ -156,7 +156,7 @@ export function registerMessagingTools(server: McpServer): void {
         'Example: { "from": "Alice", "limit": 10 } or { } (all conversations)',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         from: z.string().optional().describe('Read messages from a specific sender. Accepts: address, name, "me", "#N". Omit for inbox overview.'),
         limit: z.coerce.number().int().min(1).max(100).optional().describe('Maximum messages to return. Defaults to 20. Max 100.'),
       }),
@@ -256,7 +256,7 @@ export function registerMessagingTools(server: McpServer): void {
         'Example: { }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
       }),
     },
     async (args) => {
@@ -305,7 +305,7 @@ export function registerMessagingTools(server: McpServer): void {
         'Example: { "agentAddress": "0x1234567890abcdef1234567890abcdef12345678" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         agentAddress: z.string().describe('Target agent: Ethereum address, participant name, "me", or "#N" (account index).'),
         timeoutMs: z.coerce.number().int().min(1000).max(60_000).optional().describe('Timeout in milliseconds to wait for response. Defaults to 15000 (15 seconds). Max 60000.'),
       }),

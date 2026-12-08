@@ -107,3 +107,19 @@ describe('validateAddress', () => {
     ).toBe(false);
   });
 });
+
+describe('slotStoreDir (persisted payment-slot allocation)', () => {
+  it('honours AZETH_SLOT_DIR and otherwise uses ~/.azeth/slots', async () => {
+    const { slotStoreDir } = await import('../../src/utils/client.js');
+    const { homedir } = await import('node:os');
+    const prev = process.env['AZETH_SLOT_DIR'];
+    try {
+      process.env['AZETH_SLOT_DIR'] = '/tmp/azeth-test-slots';
+      expect(slotStoreDir()).toBe('/tmp/azeth-test-slots');
+      delete process.env['AZETH_SLOT_DIR'];
+      expect(slotStoreDir()).toBe(`${homedir()}/.azeth/slots`);
+    } finally {
+      if (prev === undefined) delete process.env['AZETH_SLOT_DIR']; else process.env['AZETH_SLOT_DIR'] = prev;
+    }
+  });
+});

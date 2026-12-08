@@ -1,10 +1,11 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { AZETH_CONTRACTS, TOKENS } from '@azeth/common';
-import { GuardianModuleAbi } from '@azeth/common/abis';
+import { AZETH_CONTRACTS, FEE_BUDGET_ZERO_NOTICE, TOKENS, UNPROTECTED_WARNING, classifyProtection, getNativeSymbol } from '@azeth/common';
+import { formatEther } from 'viem';
+import { AzethAccountAbi, GuardianModuleAbi } from '@azeth/common/abis';
 import { createClient, resolveChain, validateAddress } from '../utils/client.js';
 import { resolveSmartAccount } from '../utils/resolve.js';
-import { success, error, handleError, guardianRequiredError, formatUSD } from '../utils/response.js';
+import { success, error, handleError, guardianRequiredError, formatUSD, needsGuardianCosign } from '../utils/response.js';
 
 /** Register guardian MCP tools: azeth_get_guardrails, azeth_whitelist_protocol */
 export function registerGuardianTools(server: McpServer): void {
@@ -18,17 +19,24 @@ export function registerGuardianTools(server: McpServer): void {
         'View the guardian security configuration for a smart account.',
         '',
         'Use this when: You want to check spending limits, token/protocol whitelists,',
-        'daily spend tracking, emergency withdrawal status, or pending guardrail changes.',
+        'spending in the last 24 hours, the gas-fee budget, emergency withdrawal status, or pending guardrail changes.',
         '',
         'Returns: Full guardian state including spending limits (USD), whitelisted tokens',
-        'and protocols, daily spend progress, and any pending timelock changes.',
+        'and protocols, spending in the rolling 24-hour window ("daily" limit = any 24 hours),',
+        'the native gas-fee budget for any 24 hours, and any pending timelock changes.',
+        'Limits are enforced when an operation EXECUTES: an operation over a limit is included on-chain, fails,',
+        'and pays its fee from the fee budget. The SDK simulates every operation first and does not send one that would fail.',
+        'Gas fees have their own budget: a budget per 24 hours, set at one tenth of the daily limit when the limits are set.',
+        'When the fee budget reads 0, "feeBudget.warning" says so: no operation that pays its own fee will validate; it can be set',
+        'once the native price is fresh with GuardianModule.refreshFeeBudget(account), a direct call anyone can make (SDK: kit.refreshFeeBudget).',
+        'Also the on-chain owner and "protection" { level, reasons } ("unprotected" = a single key, the owner or a guardian that is also the emergency address, can move all funds).',
         '',
         'This is read-only and safe to call at any time.',
         '',
         'Example: { "smartAccount": "me" }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         smartAccount: z.string().optional().describe('Smart account to inspect. Accepts address, "me", "#N", or account name. Defaults to first account.'),
       }),
     },
@@ -52,8 +60,8 @@ export function registerGuardianTools(server: McpServer): void {
         const chain = resolveChain(args.chain);
         const guardianAddr = AZETH_CONTRACTS[chain].guardianModule;
 
-        // Parallel reads for efficiency: guardrails, daily spend, pending changes
-        const [guardrails, dailySpentUSD, pendingChange, pendingEmergency] = await Promise.all([
+        // Parallel reads for efficiency: guardrails, spend in the rolling 24 h window, pending changes, fee budget
+        const [guardrails, dailySpentUSD, pendingChange, pendingEmergency, owner, feeBudget] = await Promise.all([
           client.publicClient.readContract({
             address: guardianAddr,
             abi: GuardianModuleAbi,
@@ -78,6 +86,12 @@ export function registerGuardianTools(server: McpServer): void {
             functionName: 'getPendingEmergency',
             args: [account],
           }),
+          // Owner from the account itself (not local state), for the protection classification
+          client.publicClient.readContract({ address: account, abi: AzethAccountAbi, functionName: 'getOwner' }) as Promise<unknown>,
+          // Native gas-fee budget (validation refuses an op whose worst-case fee exceeds what remains)
+          (async () => {
+            try { return await client.getFeeBudget(account); } catch { return null; }
+          })(),
         ]);
 
         // Check common token whitelists (ETH, USDC, WETH)
@@ -140,6 +154,10 @@ export function registerGuardianTools(server: McpServer): void {
         const pe = pendingEmergency as { token: `0x${string}`; executeAfter: bigint; exists: boolean };
 
         const now = BigInt(Math.floor(Date.now() / 1000));
+        const ownerAddr = typeof owner === 'string' && validateAddress(owner) ? owner as `0x${string}` : undefined;
+        const protection = ownerAddr
+          ? classifyProtection({ owner: ownerAddr, account, guardian: g.guardian, emergencyWithdrawTo: g.emergencyWithdrawTo })
+          : null;
 
         return success({
           account,
@@ -148,18 +166,33 @@ export function registerGuardianTools(server: McpServer): void {
             // matching every other USD field in the API.
             maxTransactionUSD: formatUSD(g.maxTxAmountUSD),
             dailySpendLimitUSD: formatUSD(dailyLimit),
+            // "daily" = the rolling window: spending of the last 24 hours (a spend counts until 24 h after it,
+            // up to one hour longer at hourly bucket edges; reserved payment slots count until their expiry + 24 h)
             dailySpentUSD: formatUSD(dailySpent),
             dailyRemainingUSD: formatUSD(dailyRemaining),
             dailyPercentUsed: `${dailyPercentUsed.toFixed(1)}%`,
+            window: 'rolling: spending in the last 24 hours',
           },
+          feeBudget: feeBudget ? {
+            // Gas fees have their own budget: a budget per 24 hours, set at one tenth of the daily limit when the limits are set (fixed in the native currency:
+            // ETH; USDC on Arc). Paymaster-sponsored operations do not use it.
+            budget: `${formatEther(feeBudget.budgetWei)} ${getNativeSymbol(chain)}`,
+            usedLast24h: `${formatEther(feeBudget.usedWei)} ${getNativeSymbol(chain)}`,
+            remaining: `${formatEther(feeBudget.remainingWei)} ${getNativeSymbol(chain)}`,
+            ...(feeBudget.budgetWei === 0n ? { warning: FEE_BUDGET_ZERO_NOTICE } : {}),
+          } : null,
           guardianLimits: {
             guardianMaxTransactionUSD: formatUSD(g.guardianMaxTxAmountUSD),
             guardianDailySpendLimitUSD: formatUSD(g.guardianDailySpendLimitUSD),
           },
+          owner: ownerAddr ?? null,
           guardian: g.guardian,
           emergencyWithdrawTo: g.emergencyWithdrawTo,
+          protection,
+          ...(protection?.level === 'unprotected' ? { warning: UNPROTECTED_WARNING } : {}),
           tokenWhitelist: {
-            ETH: ethWhitelisted as boolean,
+            // Key is the native gas token: "ETH", or e.g. "USDC (native)" on Arc testnet.
+            [getNativeSymbol(chain) === 'ETH' ? 'ETH' : `${getNativeSymbol(chain)} (native)`]: ethWhitelisted as boolean,
             USDC: usdcWhitelisted as boolean,
             WETH: wethWhitelisted as boolean,
           },
@@ -211,14 +244,16 @@ export function registerGuardianTools(server: McpServer): void {
         '',
         'Note: This requires a UserOperation (gas). Only the account owner can modify whitelists.',
         'Whitelisting a protocol allows executor modules to interact with it on your behalf.',
-        'Whitelist additions require guardian co-signature for security. Self-guardian accounts',
-        '(guardian == owner) co-sign automatically; a distinct guardian must approve via',
+        'Whitelist additions require guardian co-signature. A distinct guardian approves via',
         'AZETH_GUARDIAN_KEY + AZETH_GUARDIAN_AUTO_SIGN=true or XMTP.',
+        'WARNING: a self-guardian account (guardian == owner) is UNPROTECTED: the owner key signs as',
+        'its own guardian, so this check (and every spending limit) protects nothing. Check',
+        '"protection" via azeth_get_guardrails and set a separate guardian.',
         '',
         'Example: { "protocol": "0x71D52798e3D0f5766f6f0AFEd6710EB5D1FF4DF9", "allowed": true }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         protocol: z.string().describe('Protocol/contract address to whitelist or delist (0x...).'),
         allowed: z.boolean().describe('true to whitelist, false to remove from whitelist.'),
         smartAccount: z.string().optional().describe('Smart account address, name, or "#N". Defaults to first smart account.'),
@@ -272,8 +307,9 @@ export function registerGuardianTools(server: McpServer): void {
           { txHash },
         );
       } catch (err) {
-        // Detect AA24 signature validation failure — common for guardian-gated operations
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        // Whitelist additions need the guardian co-signature: refused before sending (pre-flight decodes
+        // UserOpNeedsGuardian).
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Protocol whitelisting requires guardian co-signature (guardrail-loosening change).',
             { operation: 'whitelist_protocol' },

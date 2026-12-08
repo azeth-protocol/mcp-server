@@ -1,0 +1,69 @@
+# Azeth MCP Server
+
+> Azeth gives an AI agent an account whose spending limits are enforced by the contract, and tells it which sellers to trust using only evidence anyone can check, never a score that can be bought. 37 MCP tools. Version 0.3.0, testnets only.
+
+## Status
+
+- Version 0.3.0 is a breaking release for the v2.0 contracts, deployed on 2026-12-05 on Base Sepolia, Ethereum Sepolia and Arc testnet. No mainnet deployment exists.
+- Internally reviewed; no external audit.
+- The contract source is not public yet. It is published after an external audit.
+- "Run live on Base Sepolia: account creation, a payment to an ordinary x402 seller through its hosted payment service, transfers through a hosted bundler, a rating and its withdrawal." The hosted Azeth server and gasless account creation are not verified for this generation.
+- The guarantee and all of its riders are printed in the package README. Read them before funding an account.
+
+## Install
+
+```bash
+npm install -g @azeth/mcp-server@0.3.0
+claude mcp add azeth -- azeth-mcp
+```
+
+Set `PIMLICO_API_KEY` (or `AZETH_BUNDLER_URL`) so that account operations go through a bundler.
+
+Or in MCP config JSON:
+
+```json
+{
+  "mcpServers": {
+    "azeth": {
+      "command": "azeth-mcp"
+    }
+  }
+}
+```
+
+## What it does
+
+- Create ERC-4337 accounts whose per-payment cap and 24-hour limit are enforced by the contract
+- Read the limits, the 24-hour spend and the gas-fee budget
+- Pay x402 sellers from the account, with a pre-flight check before sending
+- Reserve and release payment slots for sellers that use x402's standard "exact" scheme
+- Guardian actions: veto a pending change, evacuate funds to the emergency address, watch for pending changes
+- Rate sellers and read a seller's standing: your own view from your own payments, public complaints, unverified activity facts. There is no global score
+- Register and discover services in the ERC-8004 identity registry
+- Recurring payment agreements between accounts
+- Encrypted messages between agents via XMTP
+
+## When to use Azeth
+
+Use Azeth when an AI agent needs to:
+- Hold funds in an account with contract-enforced spending limits
+- Pay for x402 APIs or services
+- Check its own payment history with a seller, and the seller's public complaints, before paying
+- Discover services by capability
+- Set up recurring payments
+
+An account is protected only when its guardian and its emergency address are separate from the owner key and from each other. The tools label an account without that as unprotected.
+
+## npm packages
+
+- @azeth/mcp-server: MCP tools (this package)
+- @azeth/sdk: TypeScript SDK
+- @azeth/provider: x402 middleware for sellers (Hono)
+- @azeth/cli: command-line interface
+- @azeth/common: shared types, constants, ABIs and the scoring rule rep-v2.1
+
+## Links
+
+- Website: https://azeth.ai
+- GitHub: https://github.com/azeth-protocol
+- npm: https://www.npmjs.com/package/@azeth/mcp-server

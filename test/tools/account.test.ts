@@ -134,6 +134,77 @@ describe('account tools', () => {
       );
     });
 
+    it('applies sub-dollar caps exactly instead of rounding them to whole dollars', async () => {
+      const mockClient = {
+        address: MOCK_SMART_ACCOUNT,
+        createAccount: vi.fn().mockResolvedValue({
+          account: '0xDeployedAccount1234567890123456789012345678',
+          tokenId: 1n,
+          txHash: '0xabc',
+        }),
+        destroy: vi.fn(),
+      };
+      mockedCreateClient.mockResolvedValue(mockClient as never);
+
+      const tool = server.tools.get('azeth_create_account')!;
+      await tool.handler({
+        privateKey: TEST_PRIVATE_KEY,
+        chain: 'baseSepolia',
+        name: 'CappedAgent',
+        entityType: 'agent',
+        description: 'Agent with sub-dollar caps',
+        capabilities: ['demo'],
+        maxTxAmountUSD: 0.05,
+        dailySpendLimitUSD: 0.2,
+      });
+
+      expect(mockClient.createAccount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          guardrails: expect.objectContaining({
+            maxTxAmountUSD: 50_000_000_000_000_000n, // $0.05
+            dailySpendLimitUSD: 200_000_000_000_000_000n, // $0.20
+            guardianMaxTxAmountUSD: 250_000_000_000_000_000n, // 5x = $0.25
+            guardianDailySpendLimitUSD: 1_000_000_000_000_000_000n, // 5x = $1.00
+          }),
+        }),
+      );
+    });
+
+    it('keeps whole-dollar caps and the testnet defaults unchanged', async () => {
+      const mockClient = {
+        address: MOCK_SMART_ACCOUNT,
+        createAccount: vi.fn().mockResolvedValue({
+          account: '0xDeployedAccount1234567890123456789012345678',
+          tokenId: 1n,
+          txHash: '0xabc',
+        }),
+        destroy: vi.fn(),
+      };
+      mockedCreateClient.mockResolvedValue(mockClient as never);
+
+      const tool = server.tools.get('azeth_create_account')!;
+      await tool.handler({
+        privateKey: TEST_PRIVATE_KEY,
+        chain: 'baseSepolia',
+        name: 'DefaultAgent',
+        entityType: 'agent',
+        description: 'Agent with default caps',
+        capabilities: ['demo'],
+      });
+
+      const WAD = 10n ** 18n;
+      expect(mockClient.createAccount).toHaveBeenCalledWith(
+        expect.objectContaining({
+          guardrails: expect.objectContaining({
+            maxTxAmountUSD: 100n * WAD,
+            dailySpendLimitUSD: 1000n * WAD,
+            guardianMaxTxAmountUSD: 500n * WAD,
+            guardianDailySpendLimitUSD: 5000n * WAD,
+          }),
+        }),
+      );
+    });
+
     it('handles AzethError from SDK', async () => {
       mockedCreateClient.mockRejectedValue(
         new AzethError('Network unreachable', 'NETWORK_ERROR'),

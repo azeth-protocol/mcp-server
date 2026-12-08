@@ -222,7 +222,7 @@ export async function resolveAddress(
 
   try {
     // Route through the SDK's secureFetch (no guard → transparent passthrough) so all
-    // mcp-server outbound HTTP lives in the SDK's single audited network module rather than a
+    // mcp-server outbound HTTP lives in the SDK's single reviewed network module rather than a
     // direct globalThis.fetch here. The target is the trusted, operator-configured server
     // (AZETH_SERVER_URL) which must allow localhost in dev — so NO SSRF guard is applied.
     const response = await secureFetch(`${serverUrl}/api/v1/registry/discover?${queryParams}`, {

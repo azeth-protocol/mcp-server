@@ -1,5 +1,17 @@
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { AzethKit, type AzethKitConfig } from '@azeth/sdk';
-import { AzethError, resolveChainAlias, resolveViemChain, RPC_ENV_KEYS, type XMTPConfig, type SupportedChainName } from '@azeth/common';
+import {
+  AzethError,
+  resolveBundlerUrlFromEnv,
+  resolveChainAlias,
+  resolvePaymasterUrlFromEnv,
+  resolveViemChain,
+  RPC_ENV_KEYS,
+  type EnvRecord,
+  type XMTPConfig,
+  type SupportedChainName,
+} from '@azeth/common';
 
 /** Resolve a chain argument to a canonical SupportedChainName.
  *  Resolution order: explicit arg > AZETH_CHAIN env > 'baseSepolia' default.
@@ -12,7 +24,7 @@ export function resolveChain(argChain?: string): SupportedChainName {
   const canonical = resolveChainAlias(raw);
   if (!canonical) {
     throw new AzethError(
-      `Unknown chain "${raw}". Supported: "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").`,
+      `Unknown chain "${raw}". Supported: "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc-testnet", "arc").`,
       'INVALID_INPUT',
     );
   }
@@ -22,13 +34,39 @@ export function resolveChain(argChain?: string): SupportedChainName {
 // Re-export for consumers within mcp-server that may still import from here
 export { resolveViemChain };
 
+/** Bundler and paymaster URLs the environment configures for ONE chain.
+ *
+ *  A bundler URL belongs to one chain. `AZETH_BUNDLER_URL` / `AZETH_PAYMASTER_URL` therefore apply only to
+ *  the default chain (`resolveChain(undefined)`: AZETH_CHAIN, or baseSepolia). Another chain is served by its
+ *  per-chain variable (`AZETH_BUNDLER_URL_<SUFFIX>` / `AZETH_PAYMASTER_URL_<SUFFIX>`, same suffixes as
+ *  `AZETH_RPC_URL_<SUFFIX>`), or by nothing: the SDK then takes the bundler from the chain table
+ *  (`SUPPORTED_CHAINS[chain].bundlerBaseUrl` + PIMLICO_API_KEY).
+ *
+ *  @param chain - Chain the tool call is for
+ *  @param env - Environment to read; defaults to `process.env`
+ */
+export function resolveChainEndpoints(
+  chain: SupportedChainName,
+  env: EnvRecord = process.env,
+): { bundlerUrl?: string; paymasterUrl?: string } {
+  // The helpers use the same default chain as resolveChain(undefined). An unknown AZETH_CHAIN names no
+  // chain, so the generic variables then apply to none (resolveChain reports the bad value when a call
+  // relies on it).
+  const bundlerUrl = resolveBundlerUrlFromEnv(chain, env)?.url;
+  const paymasterUrl = resolvePaymasterUrlFromEnv(chain, env)?.url;
+  return {
+    ...(bundlerUrl ? { bundlerUrl } : {}),
+    ...(paymasterUrl ? { paymasterUrl } : {}),
+  };
+}
+
 /** Create an AzethKit instance using the private key from the AZETH_PRIVATE_KEY
  *  environment variable. The private key is NEVER accepted as a tool parameter.
  *
  *  After creation, attempts to resolve existing smart account(s) from the factory.
  *  If no accounts exist yet, the smart account will be null (createAccount() sets it).
  *
- *  LOW-6 (Audit): A new AzethKit instance is created per MCP tool call. This is intentionally
+ *  LOW-6 (internal review): A new AzethKit instance is created per MCP tool call. This is intentionally
  *  stateless — each call gets a fresh client with no shared mutable state, which prevents
  *  cross-request contamination and simplifies error recovery. For production optimization,
  *  a singleton pattern with health-check reconnection could reduce RPC setup overhead per call.
@@ -83,6 +121,9 @@ export async function createClient(
     serverUrl: process.env['AZETH_SERVER_URL'],
     guardianKey: guardianKey as `0x${string}` | undefined,
     guardianAutoSign,
+    // Reserved x402 payment slots: allocation must persist across tool calls (one client per call) so a
+    // retry re-sends the same signed payment and a slot index is never handed out twice.
+    slotStoreDir: slotStoreDir(),
   };
 
   // SDK resolves RPC from SUPPORTED_CHAINS[chain].rpcDefault when config.rpcUrl is not set.
@@ -92,14 +133,15 @@ export async function createClient(
     config.rpcUrl = rpcUrl;
   }
 
-  const bundlerUrl = process.env['AZETH_BUNDLER_URL'];
-  if (bundlerUrl) {
-    config.bundlerUrl = bundlerUrl;
+  // Bundler/paymaster: per-chain variables, or the generic ones for the default chain only. For any other
+  // chain nothing is passed and the SDK takes the bundler from the chain table (a generic URL sent to
+  // another chain's operations fails with "AA20 account not deployed").
+  const endpoints = resolveChainEndpoints(resolvedChain);
+  if (endpoints.bundlerUrl) {
+    config.bundlerUrl = endpoints.bundlerUrl;
   }
-
-  const paymasterUrl = process.env['AZETH_PAYMASTER_URL'];
-  if (paymasterUrl) {
-    config.paymasterUrl = paymasterUrl;
+  if (endpoints.paymasterUrl) {
+    config.paymasterUrl = endpoints.paymasterUrl;
   }
 
   // Wire XMTP config from env vars for persistent installations.
@@ -129,6 +171,12 @@ export async function createClient(
   }
 
   return client;
+}
+
+/** Directory for persisted payment-slot allocation: AZETH_SLOT_DIR, else ~/.azeth/slots. Nothing is
+ *  written there until the first slot payment. */
+export function slotStoreDir(): string {
+  return process.env['AZETH_SLOT_DIR'] ?? join(homedir(), '.azeth', 'slots');
 }
 
 /** Validate that a string looks like a hex private key */

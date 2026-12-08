@@ -1,9 +1,10 @@
 import { z } from 'zod';
 import { parseEther, parseUnits, formatEther, erc20Abi } from 'viem';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { createClient, validateAddress } from '../utils/client.js';
+import { getNativeSymbol } from '@azeth/common';
+import { createClient, resolveChain, validateAddress } from '../utils/client.js';
 import { resolveAddress, resolveSmartAccount } from '../utils/resolve.js';
-import { success, error, handleError, guardianRequiredError } from '../utils/response.js';
+import { success, error, handleError, guardianRequiredError, needsGuardianCosign, nativeTokenLabel } from '../utils/response.js';
 
 /** Register the azeth_transfer MCP tool */
 export function registerTransferTools(server: McpServer): void {
@@ -25,6 +26,9 @@ export function registerTransferTools(server: McpServer): void {
         'Returns: Transaction hash, sender smart account address, recipient address (with resolution info), and amount sent.',
         '',
         'Note: This is a state-changing operation. The tool shows the resolved address before executing.',
+        'Limits: per transaction and in the last 24 hours. On-chain, a transfer over a limit is included, fails, and pays',
+        'its fee from the fee budget. This tool simulates the transfer first and does not send one that would fail (no fee);',
+        'if one is included and fails anyway, the result is OPERATION_REVERTED: its fee was paid, nothing else moved.',
         'For ETH transfers, omit the token parameter. For ERC-20 tokens, provide the token contract address AND decimals.',
         'The amount is in human-readable units (e.g., "1.5" for 1.5 ETH or "100" for 100 USDC).',
         'The sender account is determined by the AZETH_PRIVATE_KEY environment variable.',
@@ -32,10 +36,10 @@ export function registerTransferTools(server: McpServer): void {
         'Example: { "to": "Alice", "amount": "0.001" } or { "to": "0x1234...abcd", "amount": "10", "token": "0x036C...CF7e", "decimals": 6 }',
       ].join('\n'),
       inputSchema: z.object({
-        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet").'),
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Accepts "base", "baseSepolia", "ethereumSepolia", "ethereum", "arcTestnet" (and aliases like "base-sepolia", "eth-sepolia", "sepolia", "eth", "mainnet", "arc").'),
         to: z.string().describe('Recipient: Ethereum address, participant name, "me", or "#N" (account index).'),
         amount: z.string().describe('Amount to send in human-readable units (e.g., "1.5" for 1.5 ETH, "100" for 100 USDC).'),
-        token: z.string().optional().describe('ERC-20 token contract address. Omit for native ETH transfer.'),
+        token: z.string().optional().describe('ERC-20 token contract address. Omit to send the chain\'s native currency (ETH; USDC on Arc testnet).'),
         decimals: z.coerce.number().int().min(0).max(18).optional().describe('Token decimals for ERC-20 transfers. REQUIRED when token is specified. Use 6 for USDC, 18 for WETH.'),
         smartAccount: z.string().optional().describe('Smart account to transfer from: address, name, or "#N". If omitted, uses your first smart account.'),
       }),
@@ -103,9 +107,10 @@ export function registerTransferTools(server: McpServer): void {
           } else {
             const balance = await client.getBalance(senderAccount);
             if (balance.eth < amount) {
+              const sym = getNativeSymbol(resolveChain(args.chain));
               return error(
                 'INSUFFICIENT_BALANCE',
-                `Insufficient ETH balance: have ${formatEther(balance.eth)} ETH, need ${args.amount} ETH.`,
+                `Insufficient ${sym} balance: have ${formatEther(balance.eth)} ${sym}, need ${args.amount} ${sym}.`,
                 `Fund your smart account (${fromAccount ?? senderAccount}) before retrying.`,
               );
             }
@@ -155,7 +160,7 @@ export function registerTransferTools(server: McpServer): void {
 
           receiptData = {
             gasUsed: gasUsed.toString(),
-            gasCostETH: formatTokenAmount(gasCostWei, 18, 8),
+            [`gasCost${getNativeSymbol(resolveChain(args.chain))}`]: formatTokenAmount(gasCostWei, 18, 8),
             ...(events.length > 0 ? { events } : {}),
           };
         } catch {
@@ -168,7 +173,7 @@ export function registerTransferTools(server: McpServer): void {
             from: result.from,
             to: result.to,
             amount: args.amount,
-            token: result.token,
+            token: nativeTokenLabel(result.token, resolveChain(args.chain)),
             ...(toResolved.resolvedFrom ? {
               resolvedTo: `"${toResolved.resolvedFrom}" → ${toResolved.address}`,
               ...(toResolved.name ? { resolvedName: toResolved.name } : {}),
@@ -179,12 +184,12 @@ export function registerTransferTools(server: McpServer): void {
           { txHash: result.txHash },
         );
       } catch (err) {
-        if (err instanceof Error && /AA24/.test(err.message)) {
+        if (needsGuardianCosign(err)) {
           return guardianRequiredError(
             'Transfer amount exceeds your standard spending limit.',
             {
               operation: 'transfer',
-              amount: `${args.amount} ${args.token ? 'tokens' : 'ETH'}`,
+              amount: `${args.amount} ${args.token ? 'tokens' : getNativeSymbol(resolveChain(args.chain))}`,
               limit: 'Check with azeth_get_guardrails',
             },
           );
