@@ -1,14 +1,14 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { AZETH_CONTRACTS, FEE_BUDGET_ZERO_NOTICE, TOKENS, UNPROTECTED_WARNING, classifyProtection, getNativeSymbol } from '@azeth/common';
-import { formatEther } from 'viem';
+import { formatEther, formatUnits, parseUnits } from 'viem';
 import { AzethAccountAbi, GuardianModuleAbi } from '@azeth/common/abis';
 import { createClient, resolveChain, validateAddress } from '../utils/client.js';
 import { resolveSmartAccount } from '../utils/resolve.js';
 import { autoSignConfigured, requestWhitelistApproval, waitingForGuardian } from '../utils/guardian-request.js';
 import { success, error, handleError, guardianRequiredError, formatUSD, needsGuardianCosign } from '../utils/response.js';
 
-/** Register guardian MCP tools: azeth_get_guardrails, azeth_whitelist_protocol */
+/** Register guardian MCP tools: azeth_get_guardrails, azeth_whitelist_protocol, azeth_usdc_gas */
 export function registerGuardianTools(server: McpServer): void {
   // ──────────────────────────────────────────────
   // azeth_get_guardrails
@@ -367,6 +367,63 @@ export function registerGuardianTools(server: McpServer): void {
             { operation: 'whitelist_protocol' },
           );
         }
+        return handleError(err);
+      } finally {
+        try { await client?.destroy(); } catch (e) { process.stderr.write(`[azeth-mcp] destroy error: ${e instanceof Error ? e.message : String(e)}\n`); }
+      }
+    },
+  );
+
+  // ──────────────────────────────────────────────
+  // azeth_usdc_gas
+  // ──────────────────────────────────────────────
+  server.registerTool(
+    'azeth_usdc_gas',
+    {
+      description: [
+        'Pay gas fees in USDC through Circle Paymaster: read, or set, how much USDC the paymaster may take from your smart account.',
+        '',
+        'Use this when: you want operations to pay their gas fee in USDC instead of the native currency',
+        '(azeth_transfer with "gasInUSDC": true, or AZETH_GAS_IN_USDC=true for every operation).',
+        '',
+        'Circle Paymaster is an on-chain paymaster for EntryPoint v0.7 on Base and Base Sepolia. It takes the fee in USDC',
+        'from the account by transferFrom, so the account must approve it once, on-chain (an Azeth account signs no permits).',
+        'Two steps: (1) allow the paymaster as a spender with azeth_whitelist_protocol (needs the guardian);',
+        '(2) call this tool with "approve": the amount is the most the paymaster can take in total until you approve again.',
+        'The approval counts in full against the per-payment cap and the 24-hour limit when it is granted.',
+        '',
+        'Returns: the paymaster address and its current USDC allowance; with "approve", also the transaction hash.',
+        '',
+        'Example: { } (read) or { "approve": "0.40" }',
+      ].join('\n'),
+      inputSchema: z.object({
+        chain: z.string().optional().describe('Target chain. Defaults to AZETH_CHAIN env var or "baseSepolia". Circle Paymaster exists on "base" and "baseSepolia".'),
+        approve: z.string().regex(/^\d+(\.\d{1,6})?$/).optional().describe('USDC amount to approve for gas fees (e.g., "0.40"). Replaces the current allowance. Omit to read only.'),
+        smartAccount: z.string().optional().describe('Smart account address, name, or "#N". Defaults to first smart account.'),
+      }),
+    },
+    async (args) => {
+      let client;
+      try {
+        client = await createClient(args.chain, { gasInUsdc: false });
+        const account = args.smartAccount
+          ? (await resolveSmartAccount(args.smartAccount, client))!
+          : await client.resolveSmartAccount();
+        const txHash = args.approve !== undefined
+          ? await client.approveUsdcGas(parseUnits(args.approve, 6), account)
+          : undefined;
+        const { paymaster, allowance } = await client.getUsdcGasAllowance(account);
+        return success(
+          {
+            account,
+            paymaster,
+            allowanceUSDC: formatUnits(allowance, 6),
+            ...(txHash ? { txHash } : {}),
+            note: 'Use azeth_transfer with "gasInUSDC": true to pay a transfer\'s gas fee in USDC from this allowance.',
+          },
+          txHash ? { txHash } : undefined,
+        );
+      } catch (err) {
         return handleError(err);
       } finally {
         try { await client?.destroy(); } catch (e) { process.stderr.write(`[azeth-mcp] destroy error: ${e instanceof Error ? e.message : String(e)}\n`); }

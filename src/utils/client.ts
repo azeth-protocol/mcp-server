@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { AzethKit, type AzethKitConfig } from '@azeth/sdk';
 import {
   AzethError,
+  CIRCLE_PAYMASTER_V07,
   resolveBundlerUrlFromEnv,
   resolveChainAlias,
   resolvePaymasterUrlFromEnv,
@@ -85,6 +86,7 @@ export function resolveChainEndpoints(
  */
 export async function createClient(
   chain?: SupportedChainName | string,
+  options?: { gasInUsdc?: boolean },
 ): Promise<AzethKit> {
   const privateKey = process.env['AZETH_PRIVATE_KEY'];
   if (!privateKey) {
@@ -126,6 +128,10 @@ export async function createClient(
     slotStoreDir: slotStoreDir(),
     // Guardian co-signature requests must survive across tool calls: the owner completes a request in a later call.
     guardianRequestDir: guardianRequestDir(),
+    // Gas fee in USDC through Circle Paymaster: asked for by the tool call (fails on a chain without that
+    // paymaster), or by AZETH_GAS_IN_USDC=true for every operation on the chains that have it.
+    gasInUsdc: options?.gasInUsdc
+      ?? (process.env['AZETH_GAS_IN_USDC']?.toLowerCase() === 'true' && CIRCLE_PAYMASTER_V07[resolvedChain] !== undefined),
   };
 
   // SDK resolves RPC from SUPPORTED_CHAINS[chain].rpcDefault when config.rpcUrl is not set.

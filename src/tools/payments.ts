@@ -254,9 +254,10 @@ export function registerPaymentTools(server: McpServer): void {
         return success({
           paid: result.paymentMade,
           amount: result.amount?.toString(),
-          // A1: x402 settlement is always USDC (enforced in the SDK), so render a
-          // human-readable amount alongside the raw 6-decimal integer.
-          ...(result.amount !== undefined ? { amountFormatted: `${formatTokenAmount(result.amount, 6)} USDC` } : {}),
+          // A1: x402 settlement is USDC, or EURC through a reserved slot (enforced in the SDK; `asset` is set
+          // only for EURC): render a human-readable amount alongside the raw 6-decimal integer.
+          ...(result.amount !== undefined ? { amountFormatted: `${formatTokenAmount(result.amount, 6)} ${result.asset ? 'EURC' : 'USDC'}` } : {}),
+          ...(result.asset ? { asset: result.asset } : {}),
           paymentMethod: result.paymentMethod,
           ...pathFields(result),
           ...settlementFields(result),

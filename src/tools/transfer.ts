@@ -47,6 +47,7 @@ export function registerTransferTools(server: McpServer): void {
         token: z.string().optional().describe('ERC-20 token contract address. Omit to send the chain\'s native currency (ETH; USDC on Arc testnet).'),
         decimals: z.coerce.number().int().min(0).max(18).optional().describe('Token decimals for ERC-20 transfers. REQUIRED when token is specified. Use 6 for USDC, 18 for WETH.'),
         smartAccount: z.string().optional().describe('Smart account to transfer from: address, name, or "#N". If omitted, uses your first smart account.'),
+        gasInUSDC: z.boolean().optional().describe('Pay the gas fee of this transfer in USDC through Circle Paymaster (Base and Base Sepolia). The account must have approved the paymaster first (azeth_usdc_gas).'),
       }),
     },
     async (args) => {
@@ -63,7 +64,7 @@ export function registerTransferTools(server: McpServer): void {
       let fromAccount: `0x${string}` | undefined;
       let amount: bigint | undefined;
       try {
-        client = await createClient(args.chain);
+        client = await createClient(args.chain, args.gasInUSDC === undefined ? undefined : { gasInUsdc: args.gasInUSDC });
 
         // Resolve "to": address, name, "me", "#N"
         try {
@@ -186,6 +187,7 @@ export function registerTransferTools(server: McpServer): void {
               ...(toResolved.tokenId ? { resolvedTokenId: toResolved.tokenId } : {}),
             } : {}),
             ...receiptData,
+            ...(args.gasInUSDC ? { gasPaidIn: 'USDC, through Circle Paymaster' } : {}),
           },
           { txHash: result.txHash },
         );
